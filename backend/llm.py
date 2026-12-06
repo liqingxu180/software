@@ -1,0 +1,283 @@
+"""通义千问客户端（纯标准库，零第三方依赖）
+
+职责边界（很重要）：
+  · 本模块只负责「调模型、拿结果、做校验」
+  · **溯源 src 不交给模型生成** —— 模型只输出片段索引 segs，由 _build_src() 拼装
+    原因：模型生成的出处可能是编的，而溯源是本产品最核心的承诺
+  · **永不抛异常** —— 失败一律返回降级结果（degraded/reason），契约要求「永不 reject」
+
+环境变量：
+  DASHSCOPE_API_KEY   必填；不设则 available=False，调用方回退 Mock
+  DASHSCOPE_BASE_URL  选填，默认国内站
+  QWEN_OCR_MODEL      选填，默认 qwen3.8-flash（实测手写 82.6% / 印刷体 95.5%）
+  QWEN_LLM_MODEL      选填，默认 qwen3.8-flash
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+
+DEFAULT_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+DEFAULT_OCR_MODEL = "qwen3.8-flash"
+DEFAULT_LLM_MODEL = "qwen3.8-flash"
+
+# 分类固定，避免同一句话今天归"结论"明天归"待办"
+SECTIONS = ["核心结论", "代码与复杂度", "我的疑问", "待办"]
+
+OCR_TIMEOUT = 45
+LLM_TIMEOUT = 60
+
+
+def _env_key() -> str:
+    return (os.environ.get("DASHSCOPE_API_KEY") or "").strip()
+
+
+class Qwen:
+    """一层薄封装。没有 key 时 available=False，所有方法返回 None。"""
+
+    def __init__(self, key: str | None = None, base: str | None = None,
+                 ocr_model: str | None = None, llm_model: str | None = None):
+        self.key = (key if key is not None else _env_key()).strip()
+        self.base = (base or os.environ.get("DASHSCOPE_BASE_URL") or DEFAULT_BASE).rstrip("/")
+        self.ocr_model = ocr_model or os.environ.get("QWEN_OCR_MODEL") or DEFAULT_OCR_MODEL
+        self.llm_model = llm_model or os.environ.get("QWEN_LLM_MODEL") or DEFAULT_LLM_MODEL
+
+    @property
+    def available(self) -> bool:
+        return bool(self.key)
+
+    # ---------------- 底层 ----------------
+    def _post(self, path: str, body: dict, timeout: int) -> tuple[int, dict, float]:
+        if not self.available:
+            return 0, {"err": "no-api-key"}, 0.0
+        req = urllib.request.Request(
+            self.base + path,
+            data=json.dumps(body, ensure_ascii=False).encode(),
+            headers={"Authorization": f"Bearer {self.key}",
+                     "Content-Type": "application/json"},
+            method="POST",
+        )
+        t = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, json.loads(r.read()), (time.perf_counter() - t) * 1000
+        except urllib.error.HTTPError as e:
+            try:
+                detail = e.read().decode()[:300]
+            except Exception:  # noqa: BLE001
+                detail = ""
+            return e.code, {"err": f"http-{e.code}: {detail}"}, (time.perf_counter() - t) * 1000
+        except Exception as e:  # noqa: BLE001  —— 网络/超时/解析全兜住，绝不抛
+            return -1, {"err": f"{type(e).__name__}: {str(e)[:200]}"}, (time.perf_counter() - t) * 1000
+
+    @staticmethod
+    def _json_of(text: str) -> dict | None:
+        """从模型输出里抽 JSON —— 容忍前后有解释文字或代码围栏"""
+        if not text:
+            return None
+        t = text.strip()
+        if "```" in t:
+            blocks = t.split("```")
+            t = max(blocks, key=len)
+            t = re.sub(r"^\s*(json|JSON)\s*", "", t)
+        i, j = t.find("{"), t.rfind("}")
+        if i < 0 or j <= i:
+            return None
+        try:
+            return json.loads(t[i:j + 1])
+        except Exception:  # noqa: BLE001
+            return None
+
+    # ---------------- OCR ----------------
+    def ocr_image(self, img_bytes: bytes, mime: str = "image/png") -> dict | None:
+        """图片 → 文字。返回 {text, confidence, engine, latencyMs} 或 None（不可用/失败）。"""
+        if not self.available or not img_bytes:
+            return None
+        b64 = base64.b64encode(img_bytes).decode()
+        body = {
+            "model": self.ocr_model,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                {"type": "text", "text": (
+                    "把这张图片里的所有文字原样提取出来，保持原有换行与标点。"
+                    '只输出 JSON：{"text":"提取到的全部文字","confidence":0到1之间的小数}'
+                    "confidence 表示你对自己这次转写的把握。不要输出解释。"
+                )},
+            ]}],
+            "max_tokens": 3000,
+            "enable_thinking": False,   # OCR 也关：读图不需要长推理，实测可省一半延迟
+        }
+        code, data, ms = self._post("/chat/completions", body, OCR_TIMEOUT)
+        if code != 200:
+            return None
+        try:
+            raw = data["choices"][0]["message"]["content"]
+        except Exception:  # noqa: BLE001
+            return None
+        obj = self._json_of(raw)
+        if obj and isinstance(obj.get("text"), str):
+            text = obj["text"]
+            conf = obj.get("confidence", 0.85)
+        else:
+            # 模型没给 JSON：退回「整段当文字」，置信度取保守默认值
+            text, conf = raw.strip(), 0.85
+        try:
+            conf = float(conf)
+        except Exception:  # noqa: BLE001
+            conf = 0.85
+        if conf != conf or conf < 0 or conf > 1:  # NaN / 越界
+            conf = 0.85
+        return {"text": text, "confidence": round(conf, 4),
+                "engine": f"qwen:{self.ocr_model}", "latencyMs": int(ms)}
+
+    # ---------------- 融合（多模态核心） ----------------
+    @staticmethod
+    def _build_src(segments: list, idxs) -> str:
+        """由**编排层**把片段索引翻译成出处字符串。模型不参与，杜绝编造出处。"""
+        parts, seen = [], set()
+        for i in idxs if isinstance(idxs, (list, tuple)) else [idxs]:
+            try:
+                n = int(i)
+                if n < 0:            # ⚠️ 负索引在 Python 里合法，会静默取到最后一段
+                    continue
+                seg = segments[n]
+            except (ValueError, TypeError, IndexError):
+                continue
+            if n in seen:
+                continue
+            seen.add(n)
+            src = str(seg.get("source") or seg.get("type") or f"片段{n}")
+            conf = seg.get("confidence")
+            parts.append(f"{src}（置信度 {conf}）" if isinstance(conf, (int, float)) else src)
+        return " + ".join(parts) if parts else "来源未标注"
+
+    @staticmethod
+    def _humanize(text: str, segments: list) -> str:
+        """把模型爱写的「片段[0]」「片段 1」换成真实来源名。
+        模型只知道编号，不知道来源名——所以这一步必须由我们做，且是确定性的。"""
+        if not text:
+            return text
+
+        def repl(m):
+            try:
+                i = int(m.group(1))
+                if i < 0:          # 负索引是合法的 Python 写法，但不是有效片段号
+                    return m.group(0)
+                seg = segments[i]
+            except (ValueError, IndexError):
+                return m.group(0)
+            name = str(seg.get("source") or seg.get("type") or f"片段{i}")
+            return f"「{name}」"
+
+        return re.sub(r"片段\s*\[?\s*(\d+)\s*\]?", repl, text)
+
+    def structure(self, segments: list, note_template: dict | None = None) -> dict | None:
+        """多模态融合：多来源片段 → 结构化笔记。
+
+        做四件事：去重 / 互补 / 按用途归类 / **冲突标记（不自己选）**
+        返回 {title, sections:[{h,points[],src}], segmentCount, engine, conflicts[]}
+        或 None（不可用/失败）——由调用方决定是否降级。
+        """
+        if not self.available or not segments:
+            return None
+
+        lines = []
+        for i, s in enumerate(segments):
+            src = s.get("source") or s.get("type") or f"片段{i}"
+            conf = s.get("confidence")
+            tag = f"{src}" + (f"（置信度 {conf}）" if isinstance(conf, (int, float)) else "")
+            lines.append(f"[{i}] 来源={tag}\n    内容={s.get('text', '')}")
+        seg_block = "\n".join(lines)
+        want = "、".join(f"「{x}」" for x in SECTIONS)
+
+        prompt = (
+            "你是学习笔记整理器。下面是一节课里来自不同来源的片段，每段前面方括号是它的编号。\n\n"
+            f"{seg_block}\n\n"
+            "请完成四件事：\n"
+            "1) 去重：同一事实在多个片段重复出现时，只保留一条，但要把重复的片段编号都记下来；\n"
+            "2) 互补：一个片段只说了一半、另一个片段补全时，合并成一条完整表述；\n"
+            f"3) 归类：按**用途**分节（不是按来源分），section 标题只能从这四类里选：{want}；\n"
+            "4) 冲突：若两个片段对同一事实给出不一致（例如数值不同：一处 O(n)、另一处 O(log n)），"
+            "**不要自己选哪个对**，把它们列进 conflicts。\n\n"
+            "**铁律：同一条内容只能出现在一个 section 里**——不要既放进「我的疑问」又放进「待办」；"
+            "若某片段既是疑问又需跟进，只保留在「待办」里。宁可少一节，不要重复。\n\n"
+            "**另一条铁律：即使某片段在某一处与其他片段冲突，它里面不冲突的其他内容仍要保留。**"
+            "（实测教训：曾因录音里一处 O(n)/O(log n) 存疑，把整段录音的内容全丢了。）"
+            "冲突只影响那一处事实，不影响同段里的其他事实。\n\n"
+            "严格输出 JSON，不要任何解释：\n"
+            '{"title":"整篇标题",'
+            '"sections":[{"h":"核心结论","points":["一条完整表述"],"segs":[0,2]}],'
+            '"conflicts":[{"segs":[0,1],"reason":"简述哪里不一致"}]}\n'
+            "要求：segs 里只能出现上面出现过的编号；没有冲突时 conflicts 给空数组。"
+        )
+
+        body = {
+            "model": self.llm_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 900,
+            "temperature": 0.0,        # 0 温度：笔记要稳定可复现
+            # ⚠️ 必须关思考：实测同一 prompt
+            #    开思考 = 69,910 ms / 6,996 token（4 节）
+            #    关思考 =  3,178 ms /   269 token（3 节，同样检出冲突）
+            #    差 22 倍延迟、26 倍成本，交互式场景不可接受
+            "enable_thinking": False,
+        }
+        code, data, ms = self._post("/chat/completions", body, LLM_TIMEOUT)
+        if code != 200:
+            return None
+        try:
+            raw = data["choices"][0]["message"]["content"]
+        except Exception:  # noqa: BLE001
+            return None
+        obj = self._json_of(raw)
+        if not obj:
+            return None
+
+        # ---- 校验与清洗：模型输出不可信，一律过一遍 ----
+        title = obj.get("title")
+        if not isinstance(title, str) or not title.strip():
+            title = (note_template or {}).get("title") or "本节课笔记"
+
+        sections = []
+        for sec in obj.get("sections") or []:
+            if not isinstance(sec, dict):
+                continue
+            h = sec.get("h")
+            if not isinstance(h, str) or not h.strip():
+                continue
+            points = [str(p).strip() for p in (sec.get("points") or []) if str(p).strip()]
+            if not points:
+                continue
+            src = self._build_src(segments, sec.get("segs") or [])
+            sections.append({"h": h.strip()[:20], "points": points, "src": src})
+
+        if not sections:
+            return None   # 空结构等于失败，让调用方降级
+
+        conflicts = []
+        for c in obj.get("conflicts") or []:
+            if not isinstance(c, dict):
+                continue
+            reason = str(c.get("reason") or "").strip()
+            if not reason:
+                continue
+            conflicts.append({"src": self._build_src(segments, c.get("segs") or []),
+                              "reason": self._humanize(reason, segments)[:200]})
+
+        return {
+            "title": title.strip()[:40],
+            "sections": sections,
+            "segmentCount": len(segments),
+            "engine": f"qwen:{self.llm_model}",
+            "conflicts": conflicts,
+            "latencyMs": int(ms),
+        }
+
+
+def default_client() -> Qwen:
+    return Qwen()
