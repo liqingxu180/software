@@ -711,6 +711,21 @@ class Handler(BaseHTTPRequestHandler):
                     conf = 0.5
                 src = data.get("imageRef") or data.get("ref") or ""
                 img, mime = _extract_image(data, src)
+                mode = (data.get("mode") or "cloud").lower()
+                # mode=local：端侧优先（调用方需自己知道这张图是印刷体）。
+                # 不做 auto 自动路由 —— 实测端侧结果的可信度无法从文本判别，见 ocr_local 文档头。
+                if img and mode == "local":
+                    import ocr_local
+                    got_local = ocr_local.ocr_local(img, ".png" if "png" in mime else ".jpg")
+                    if got_local and got_local.get("text"):
+                        self._send(200, {
+                            "text": got_local["text"],
+                            "confidence": max(0.0, min(1.0, float(got_local["confidence"]))),
+                            "source": src, "engine": got_local["engine"],
+                            "latencyMs": int(got_local["latencyMs"] or 0),
+                        })
+                        return
+                    # 端侧不可用/失败 → 落到云端
                 if img:
                     got = llm.default_client().ocr_image(img, mime)
                     if got and got.get("text"):
