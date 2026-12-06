@@ -39,6 +39,7 @@ _ADDED_COLUMNS = {
         "source": "TEXT DEFAULT ''", "version": "TEXT DEFAULT 'v1'",
         "page": "INTEGER DEFAULT 0", "ord": "INTEGER DEFAULT 0",
         "confidence": "REAL DEFAULT 1.0",
+        "start_ms": "INTEGER DEFAULT 0", "end_ms": "INTEGER DEFAULT 0",
     },
     "knowledge_point": {
         "prereq": "TEXT DEFAULT ''", "related_courses": "TEXT DEFAULT ''",
@@ -407,6 +408,82 @@ def search(
     if own:
         conn.close()
     return out
+
+
+
+# ---- document：源文件元数据（溯源链锚点） ------------------------------------
+
+_DOC_FIELDS = (
+    "filename", "path", "mime", "bytes", "sha256", "kind",
+    "course", "chapter", "page_count", "source", "captured_at", "version",
+)
+
+
+def add_document(doc_id: str, **kw) -> str:
+    """登记一份源文件。同 doc_id 重复调用即更新（幂等）。"""
+    if not doc_id:
+        raise ValueError("doc_id is required")
+    cols = [k for k in _DOC_FIELDS if k in kw]
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            exists = conn.execute("SELECT 1 FROM document WHERE doc_id=?", (doc_id,)).fetchone()
+            if exists:
+                if cols:
+                    sets = ", ".join(f"{k}=?" for k in cols)
+                    conn.execute(f"UPDATE document SET {sets} WHERE doc_id=?",
+                                 [kw[k] for k in cols] + [doc_id])
+            else:
+                allc = ["doc_id"] + cols
+                ph = ", ".join("?" for _ in allc)
+                conn.execute(f"INSERT INTO document ({', '.join(allc)}) VALUES ({ph})",
+                             [doc_id] + [kw[k] for k in cols])
+            conn.commit()
+        return doc_id
+    finally:
+        conn.close()
+
+
+def get_document(doc_id: str) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM document WHERE doc_id=?", (doc_id,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def list_documents(course: str | None = None, kind: str | None = None,
+                   limit: int = 200) -> list[dict]:
+    sql = "SELECT * FROM document"
+    where, args = [], []
+    if course:
+        where.append("course=?")
+        args.append(course)
+    if kind:
+        where.append("kind=?")
+        args.append(kind)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY doc_id LIMIT ?"
+    args.append(int(limit))
+    conn = _connect()
+    try:
+        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+    finally:
+        conn.close()
+
+
+def find_document_by_sha(sha256: str) -> dict | None:
+    """按内容指纹查重（重复导入同一文件时用）。"""
+    if not sha256:
+        return None
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM document WHERE sha256=? LIMIT 1", (sha256,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
 
 
 def stats(conn: sqlite3.Connection | None = None) -> dict:
