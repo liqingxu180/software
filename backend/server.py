@@ -231,6 +231,36 @@ def _try_llm_sections(segs, tpl, chunks, title):
         return None
 
 
+def _extract_audio(data: dict, ref: str):
+    """从请求里取音频字节。取不到返回 (None, "wav")，让调用方走「语音后置」降级。
+
+    支持：data["audio"] 为 base64 或 data:URL；或 ref 本身是 data:audio/... 的 URL。
+    **不下载 http(s) URL**（避免服务端 SSRF）。
+    """
+    import base64 as _b64
+
+    raw = data.get("audio") or data.get("audio_data") or ""
+    if raw:
+        fmt = (data.get("format") or data.get("mime") or "wav")
+        fmt = str(fmt).split("/")[-1].replace("x-wav", "wav").replace("mpeg", "mp3")
+        body = raw.split(",", 1)[1] if raw.startswith("data:") else raw
+        if raw.startswith("data:") and ";" in raw:
+            head = raw[5:raw.index(";")]
+            fmt = head.split("/")[-1].replace("x-wav", "wav").replace("mpeg", "mp3")
+        try:
+            return _b64.b64decode(body, validate=False), fmt or "wav"
+        except Exception:  # noqa: BLE001
+            return None, "wav"
+    if isinstance(ref, str) and ref.startswith("data:audio/"):
+        try:
+            head, body = ref.split(",", 1)
+            fmt = head[5:head.index(";")].split("/")[-1].replace("x-wav", "wav").replace("mpeg", "mp3")
+            return _b64.b64decode(body, validate=False), fmt or "wav"
+        except Exception:  # noqa: BLE001
+            return None, "wav"
+    return None, "wav"
+
+
 def _extract_image(data: dict, ref: str):
     """从请求里取出图片字节。取不到就返回 (None, mime)，让调用方走兜底 stub。
 
@@ -641,6 +671,33 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/structure":
                 tpl = data.get("noteTemplate") or data.get("note") or {}
                 self._send(200, build_structure(data.get("segments", []), tpl))
+                return
+            if p == "/asr":
+                # 语音 → 文字（非流式，omni 模型）。**没有音频就走「语音后置」降级**，
+                # 与前端 adapters.real.js 现在的 asr-postponed 语义一致，不伪造识别结果。
+                text = data.get("text") or data.get("fallback_text") or ""
+                conf = data.get("confidence", data.get("fallback_confidence", 0.5))
+                try:
+                    conf = max(0.0, min(1.0, float(conf)))
+                except (TypeError, ValueError):
+                    conf = 0.5
+                src = data.get("audioRef") or data.get("ref") or ""
+                au, fmt = _extract_audio(data, src)
+                if au:
+                    got = llm.default_client().asr_audio(au, fmt)
+                    if got and got.get("text"):
+                        self._send(200, {
+                            "text": got["text"],
+                            "confidence": max(0.0, min(1.0, float(got.get("confidence", 0.5)))),
+                            "source": src, "engine": got.get("engine", "qwen"),
+                            "latencyMs": int(got.get("latencyMs") or 0),
+                        })
+                        return
+                self._send(200, {
+                    "text": text, "confidence": conf, "source": src,
+                    "engine": "asr-postponed", "latencyMs": 0,
+                    "degraded": True, "reason": "ASR_POSTPONED",
+                })
                 return
             if p == "/ocr":
                 # C02：云端 OCR。**有图就真识别，没图走兜底**（兜底不伪造结果）。

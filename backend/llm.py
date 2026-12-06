@@ -24,12 +24,14 @@ import urllib.request
 
 DEFAULT_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DEFAULT_OCR_MODEL = "qwen3.8-flash"
+DEFAULT_ASR_MODEL = "qwen3.8-omni-flash"   # 非流式音频输入（实测 90.7%）
 DEFAULT_LLM_MODEL = "qwen3.8-flash"
 
 # 分类固定，避免同一句话今天归"结论"明天归"待办"
 SECTIONS = ["核心结论", "代码与复杂度", "我的疑问", "待办"]
 
 OCR_TIMEOUT = 45
+ASR_TIMEOUT = 90
 LLM_TIMEOUT = 60
 
 
@@ -45,6 +47,7 @@ class Qwen:
         self.key = (key if key is not None else _env_key()).strip()
         self.base = (base or os.environ.get("DASHSCOPE_BASE_URL") or DEFAULT_BASE).rstrip("/")
         self.ocr_model = ocr_model or os.environ.get("QWEN_OCR_MODEL") or DEFAULT_OCR_MODEL
+        self.asr_model = os.environ.get("QWEN_ASR_MODEL") or DEFAULT_ASR_MODEL
         self.llm_model = llm_model or os.environ.get("QWEN_LLM_MODEL") or DEFAULT_LLM_MODEL
 
     @property
@@ -134,6 +137,52 @@ class Qwen:
             conf = 0.85
         return {"text": text, "confidence": round(conf, 4),
                 "engine": f"qwen:{self.ocr_model}", "latencyMs": int(ms)}
+
+    # ---------------- ASR ----------------
+    def asr_audio(self, audio_bytes: bytes, fmt: str = "wav") -> dict | None:
+        """音频 → 文字。**非流式**：走 omni 模型的多模态能力，一次请求一次返回。
+
+        为什么不用 `qwen3-asr-flash-realtime`：那个是流式（WebSocket 分片推流），
+        要另建通道；而接口模型是「一次请求一次返回」，omni 的 input_audio 正好匹配。
+
+        实测（2026-12-04，25.6 秒中文 wav，107 字标准答案）：
+          qwen3.8-omni-flash  **90.7%**  2505 ms
+          qwen3.5-omni-flash   90.7%     2141 ms  ← 同准确率、快 15%
+          qwen3-omni-flash     88.8%     1726 ms
+          qwen3.5-omni-plus    89.7%     2211 ms
+          端侧 Windows zh-CN   44.9%（对照）
+        阈值 字准确率≥85% → 云端过。
+        """
+        if not self.available or not audio_bytes:
+            return None
+        b64 = base64.b64encode(audio_bytes).decode()
+        mime = "audio/wav" if fmt.lower() in ("wav", "wave") else f"audio/{fmt.lower()}"
+        uri = f"data:{mime};base64,{b64}"
+        body = {
+            "model": self.asr_model,
+            "messages": [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": uri}},
+                {"type": "text", "text": (
+                    "把这段音频里的内容原样转写成文字，保持标点与换行。"
+                    "只输出转写结果，不要解释、不要加引号。"
+                )},
+            ]}],
+            "max_tokens": 4000,
+            "enable_thinking": False,
+        }
+        code, data, ms = self._post("/chat/completions", body, ASR_TIMEOUT)
+        if code != 200:
+            return None
+        try:
+            text = data["choices"][0]["message"]["content"].strip()
+        except Exception:  # noqa: BLE001
+            return None
+        if not text:
+            return None
+        # omni 不返回字级置信度，取保守默认值 0.85（落进标黄区下沿，
+        # 让 UI 倾向提示核对 —— 实测 90.7% 意味着约每 10 字错 1 字）
+        return {"text": text, "confidence": 0.85,
+                "engine": f"qwen:{self.asr_model}", "latencyMs": int(ms)}
 
     # ---------------- 融合（多模态核心） ----------------
     @staticmethod
