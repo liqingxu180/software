@@ -25,6 +25,7 @@ import urllib.request
 DEFAULT_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DEFAULT_OCR_MODEL = "qwen3.8-flash"
 DEFAULT_ASR_MODEL = "qwen3.8-omni-flash"   # 非流式音频输入（实测 90.7%）
+DEFAULT_FORMULA_MODEL = "qwen3-vl-plus"    # 公式→LaTeX（实测条目级 ≈93%）
 DEFAULT_LLM_MODEL = "qwen3.8-flash"
 
 # 分类固定，避免同一句话今天归"结论"明天归"待办"
@@ -32,6 +33,7 @@ SECTIONS = ["核心结论", "代码与复杂度", "我的疑问", "待办"]
 
 OCR_TIMEOUT = 45
 ASR_TIMEOUT = 90
+FORMULA_TIMEOUT = 120
 LLM_TIMEOUT = 60
 
 
@@ -48,6 +50,7 @@ class Qwen:
         self.base = (base or os.environ.get("DASHSCOPE_BASE_URL") or DEFAULT_BASE).rstrip("/")
         self.ocr_model = ocr_model or os.environ.get("QWEN_OCR_MODEL") or DEFAULT_OCR_MODEL
         self.asr_model = os.environ.get("QWEN_ASR_MODEL") or DEFAULT_ASR_MODEL
+        self.formula_model = os.environ.get("QWEN_FORMULA_MODEL") or DEFAULT_FORMULA_MODEL
         self.llm_model = llm_model or os.environ.get("QWEN_LLM_MODEL") or DEFAULT_LLM_MODEL
 
     @property
@@ -137,6 +140,70 @@ class Qwen:
             conf = 0.85
         return {"text": text, "confidence": round(conf, 4),
                 "engine": f"qwen:{self.ocr_model}", "latencyMs": int(ms)}
+
+    # ---------------- 公式 → LaTeX ----------------
+    def formula_latex(self, img_bytes: bytes, mime: str = "image/jpeg") -> dict | None:
+        """图片里的数学公式 → LaTeX（只提公式，不转写正文汉字）。
+
+        为什么单独一个方法而不是复用 ocr_image：
+          **prompt 完全不同**。实测同一张公式页：
+            · 通用「提取所有文字」→ 字符级 0%（模型被迫转写课本正文，公式结构丢失）
+            · 「只提取公式 + LaTeX」→ **条目级 ≈93%**（15 条核 14 条结构正确）
+          所以公式必须走专用 prompt + 强视觉模型（qwen3-vl-plus）。
+
+        这一路天然需要人工核对，但**它是四类里唯一能自动数值验错的**：
+        抽出的行列式/递推式可代入数值算一遍，算不得就是错的（见 A-W2-3 §二·十）。
+        """
+        if not self.available or not img_bytes:
+            return None
+        b64 = base64.b64encode(img_bytes).decode()
+        body = {
+            "model": self.formula_model,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                {"type": "text", "text": (
+                    "这张图里有数学公式（可能是行列式、递推式、乘积等）。"
+                    "请**只提取数学公式**，用 LaTeX 表示，按从上到下、从左到右的顺序逐条输出。"
+                    "不要转写汉字正文和手写中文说明，只要公式本身。"
+                    "每条公式占一行，前面标序号。不要加代码围栏。"
+                )},
+            ]}],
+            "max_tokens": 2500,
+            "enable_thinking": False,
+        }
+        code, data, ms = self._post("/chat/completions", body, FORMULA_TIMEOUT)
+        if code != 200:
+            return None
+        try:
+            raw = data["choices"][0]["message"]["content"].strip()
+        except Exception:  # noqa: BLE001
+            return None
+        if "```" in raw:
+            raw = max(raw.split("```"), key=len).lstrip("latex\n ")
+        # 拆成条目：**不能按行拆** —— 一个 vmatrix 会跨很多行。
+        # 规则：累积行，直到「花括号配平 且 \begin/\end 配对 且 不以 \ 续行」才收一条。
+        items = []
+        buf = []
+        depth = 0
+        env_depth = 0
+        for ln in raw.splitlines():
+            t = re.sub(r"^\s*\d+\s*[\.、)]\s*", "", ln).strip()
+            if not t or t.startswith("```"):
+                continue
+            buf.append(t)
+            depth += t.count("{") - t.count("}")
+            env_depth += len(re.findall(r"\\begin\{", t)) - len(re.findall(r"\\end\{", t))
+            continues = t.endswith("\\\\")
+            if depth <= 0 and env_depth <= 0 and not continues:
+                items.append(" ".join(buf))
+                buf, depth, env_depth = [], 0, 0
+        if buf:
+            items.append(" ".join(buf))
+        items = [it for it in items if it.strip()]
+        if not items:
+            return None
+        return {"latex": raw, "items": items, "count": len(items),
+                "engine": f"qwen:{self.formula_model}", "latencyMs": int(ms)}
 
     # ---------------- ASR ----------------
     def asr_audio(self, audio_bytes: bytes, fmt: str = "wav") -> dict | None:

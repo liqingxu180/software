@@ -699,6 +699,31 @@ class Handler(BaseHTTPRequestHandler):
                     "degraded": True, "reason": "ASR_POSTPONED",
                 })
                 return
+            if p == "/formula":
+                # 公式 → LaTeX。**prompt 与 /ocr 完全不同**（只提公式不转正文），
+                # 实测条目级 ≈93%，而通用 /ocr 走字符级只有 0%。
+                # 没有图 → degraded（不伪造）。
+                src = data.get("imageRef") or data.get("ref") or ""
+                img, mime = _extract_image(data, src)
+                if not img:
+                    self._send(200, {"latex": "", "items": [], "count": 0,
+                                     "source": src, "engine": "formula-no-image",
+                                     "latencyMs": 0, "degraded": True,
+                                     "reason": "NO_IMAGE"})
+                    return
+                got = llm.default_client().formula_latex(img, mime)
+                if not got:
+                    self._send(200, {"latex": "", "items": [], "count": 0,
+                                     "source": src, "engine": "formula-degraded",
+                                     "latencyMs": 0, "degraded": True,
+                                     "reason": "CLOUD_UNAVAILABLE"})
+                    return
+                self._send(200, {
+                    "latex": got["latex"], "items": got["items"], "count": got["count"],
+                    "source": src, "engine": got["engine"],
+                    "latencyMs": got["latencyMs"], "degraded": False,
+                })
+                return
             if p == "/ocr":
                 # C02：云端 OCR。**有图就真识别，没图走兜底**（兜底不伪造结果）。
                 # 入参兼容 adapters.real.js 的 {ref, text, confidence}（不发图）→ 行为不变；
