@@ -286,8 +286,11 @@ class Qwen:
         return {"text": text, "confidence": 0.85,
                 "engine": f"qwen:{self.asr_model}", "latencyMs": int(ms)}
 
-    # ---------------- 工厂 ----------------
-    @staticmethod
-    def default_client() -> Qwen:
-        """默认客户端：Key 与端点由环境变量决定（见 _env_key / _env_base）。"""
-        return Qwen()
+
+# ---------------- 工厂 ----------------
+# 必须是**模块级**函数：server.py 的 /ocr、/asr、/formula 都写 `llm.default_client()`。
+# （曾经误放进类里当 staticmethod，三处调用会 AttributeError —— test_llm_endpoints 有回归断言）
+def default_client() -> Qwen:
+    """默认客户端：Key 与端点由环境变量决定（见 _env_key / _env_base）。"""
+    return Qwen()
+

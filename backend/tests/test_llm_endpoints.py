@@ -97,5 +97,30 @@ class TestModelSelection(_Base):
         self.assertEqual(q.base, llm.DEFAULT_BASE)
 
 
+class TestDefaultClientIsModuleLevel(_Base):
+    """回归断言：default_client 必须是**模块级**函数。
+
+    server.py 的 /ocr、/asr、/formula 三处都写 `llm.default_client()`；
+    它一旦被挪进类里当 staticmethod，这三个路由会 AttributeError 而 500。
+    """
+
+    def test_module_level_callable_exists(self):
+        self.assertTrue(hasattr(llm, "default_client"))
+        self.assertTrue(callable(llm.default_client))
+
+    def test_returns_qwen_instance(self):
+        os.environ["STUDYFLOW_BAILIAN_KEY"] = "sk-payg"
+        q = llm.default_client()
+        self.assertIsInstance(q, llm.Qwen)
+        self.assertTrue(q.available)
+
+    def test_every_route_call_site_resolves(self):
+        """把 server.py 里真实出现的三处调用逐个走一遍（不联网，只看能不能解析）。"""
+        os.environ["STUDYFLOW_BAILIAN_KEY"] = "sk-payg"
+        self.assertIsNotNone(llm.default_client().asr_audio)
+        self.assertIsNotNone(llm.default_client().formula_latex)
+        self.assertIsNotNone(llm.default_client().ocr_image)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
