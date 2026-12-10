@@ -38,7 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import graph
-import llm
+import media_api
 import rag
 import scoring
 import scheduler
@@ -229,66 +229,6 @@ def _try_llm_sections(segs, tpl, chunks, title):
         return {"title": parsed.get("title") or title, "sections": sections, "engine": engine}
     except Exception:  # noqa: BLE001
         return None
-
-
-def _extract_audio(data: dict, ref: str):
-    """从请求里取音频字节。取不到返回 (None, "wav")，让调用方走「语音后置」降级。
-
-    支持：data["audio"] 为 base64 或 data:URL；或 ref 本身是 data:audio/... 的 URL。
-    **不下载 http(s) URL**（避免服务端 SSRF）。
-    """
-    import base64 as _b64
-
-    raw = data.get("audio") or data.get("audio_data") or ""
-    if raw:
-        fmt = (data.get("format") or data.get("mime") or "wav")
-        fmt = str(fmt).split("/")[-1].replace("x-wav", "wav").replace("mpeg", "mp3")
-        body = raw.split(",", 1)[1] if raw.startswith("data:") else raw
-        if raw.startswith("data:") and ";" in raw:
-            head = raw[5:raw.index(";")]
-            fmt = head.split("/")[-1].replace("x-wav", "wav").replace("mpeg", "mp3")
-        try:
-            return _b64.b64decode(body, validate=False), fmt or "wav"
-        except Exception:  # noqa: BLE001
-            return None, "wav"
-    if isinstance(ref, str) and ref.startswith("data:audio/"):
-        try:
-            head, body = ref.split(",", 1)
-            fmt = head[5:head.index(";")].split("/")[-1].replace("x-wav", "wav").replace("mpeg", "mp3")
-            return _b64.b64decode(body, validate=False), fmt or "wav"
-        except Exception:  # noqa: BLE001
-            return None, "wav"
-    return None, "wav"
-
-
-def _extract_image(data: dict, ref: str):
-    """从请求里取出图片字节。取不到就返回 (None, mime)，让调用方走兜底 stub。
-
-    支持三种来源（按优先级）：
-      1. data["image"]    —— base64 或 data:URL（显式传图）
-      2. ref 是 data:URL  —— 前端直接塞 URL
-      3. ref 是 http(s)   —— 暂不下载（避免服务端 SSRF），返回 None
-    """
-    import base64 as _b64
-
-    raw = data.get("image") or ""
-    if raw:
-        mime = data.get("mime") or "image/png"
-        body = raw.split(",", 1)[1] if raw.startswith("data:") else raw
-        if raw.startswith("data:") and ";" in raw:
-            mime = raw[5:raw.index(";")]
-        try:
-            return _b64.b64decode(body, validate=False), mime
-        except Exception:  # noqa: BLE001
-            return None, mime
-    if isinstance(ref, str) and ref.startswith("data:image/"):
-        try:
-            head, body = ref.split(",", 1)
-            mime = head[5:head.index(";")]
-            return _b64.b64decode(body, validate=False), mime
-        except Exception:  # noqa: BLE001
-            return None, "image/png"
-    return None, "image/png"
 
 
 def build_structure(segments, note_template) -> dict:
@@ -673,100 +613,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, build_structure(data.get("segments", []), tpl))
                 return
             if p == "/asr":
-                # 语音 → 文字（非流式，omni 模型）。**没有音频就走「语音后置」降级**，
-                # 与前端 adapters.real.js 现在的 asr-postponed 语义一致，不伪造识别结果。
-                text = data.get("text") or data.get("fallback_text") or ""
-                conf = data.get("confidence", data.get("fallback_confidence", 0.5))
-                try:
-                    conf = max(0.0, min(1.0, float(conf)))
-                except (TypeError, ValueError):
-                    conf = 0.5
-                src = data.get("audioRef") or data.get("ref") or ""
-                au, fmt = _extract_audio(data, src)
-                if au:
-                    got = llm.default_client().asr_audio(au, fmt)
-                    if got and got.get("text"):
-                        self._send(200, {
-                            "text": got["text"],
-                            "confidence": max(0.0, min(1.0, float(got.get("confidence", 0.5)))),
-                            "source": src, "engine": got.get("engine", "qwen"),
-                            "latencyMs": int(got.get("latencyMs") or 0),
-                        })
-                        return
-                self._send(200, {
-                    "text": text, "confidence": conf, "source": src,
-                    "engine": "asr-postponed", "latencyMs": 0,
-                    "degraded": True, "reason": "ASR_POSTPONED",
-                })
+                self._send(*media_api.handle_asr(data))
                 return
             if p == "/formula":
-                # 公式 → LaTeX。**prompt 与 /ocr 完全不同**（只提公式不转正文），
-                # 实测条目级 ≈93%，而通用 /ocr 走字符级只有 0%。
-                # 没有图 → degraded（不伪造）。
-                src = data.get("imageRef") or data.get("ref") or ""
-                img, mime = _extract_image(data, src)
-                if not img:
-                    self._send(200, {"latex": "", "items": [], "count": 0,
-                                     "source": src, "engine": "formula-no-image",
-                                     "latencyMs": 0, "degraded": True,
-                                     "reason": "NO_IMAGE"})
-                    return
-                got = llm.default_client().formula_latex(img, mime)
-                if not got:
-                    self._send(200, {"latex": "", "items": [], "count": 0,
-                                     "source": src, "engine": "formula-degraded",
-                                     "latencyMs": 0, "degraded": True,
-                                     "reason": "CLOUD_UNAVAILABLE"})
-                    return
-                self._send(200, {
-                    "latex": got["latex"], "items": got["items"], "count": got["count"],
-                    "source": src, "engine": got["engine"],
-                    "latencyMs": got["latencyMs"], "degraded": False,
-                })
+                self._send(*media_api.handle_formula(data))
                 return
             if p == "/ocr":
-                # C02：云端 OCR。**有图就真识别，没图走兜底**（兜底不伪造结果）。
-                # 入参兼容 adapters.real.js 的 {ref, text, confidence}（不发图）→ 行为不变；
-                # 要真识别时额外传 image（base64 或 data:URL），或把 ref 直接给成 data:URL。
-                text = data.get("text") or data.get("fallback_text") or ""
-                conf = data.get("confidence", data.get("fallback_confidence", 0.5))
-                try:
-                    conf = max(0.0, min(1.0, float(conf)))
-                except (TypeError, ValueError):
-                    conf = 0.5
-                src = data.get("imageRef") or data.get("ref") or ""
-                img, mime = _extract_image(data, src)
-                mode = (data.get("mode") or "cloud").lower()
-                # mode=local：端侧优先（调用方需自己知道这张图是印刷体）。
-                # 不做 auto 自动路由 —— 实测端侧结果的可信度无法从文本判别，见 ocr_local 文档头。
-                if img and mode == "local":
-                    import ocr_local
-                    got_local = ocr_local.ocr_local(img, ".png" if "png" in mime else ".jpg")
-                    if got_local and got_local.get("text"):
-                        self._send(200, {
-                            "text": got_local["text"],
-                            "confidence": max(0.0, min(1.0, float(got_local["confidence"]))),
-                            "source": src, "engine": got_local["engine"],
-                            "latencyMs": int(got_local["latencyMs"] or 0),
-                        })
-                        return
-                    # 端侧不可用/失败 → 落到云端
-                if img:
-                    got = llm.default_client().ocr_image(img, mime)
-                    if got and got.get("text"):
-                        self._send(200, {
-                            "text": got["text"],
-                            "confidence": max(0.0, min(1.0, float(got.get("confidence", 0.5)))),
-                            "source": src, "engine": got.get("engine", "qwen"),
-                            "latencyMs": int(got.get("latencyMs") or 0),
-                        })
-                        return
-                    # 有图但识别失败/无 key → 落到下面兜底
-                self._send(200, {
-                    "text": text, "confidence": conf, "source": src,
-                    "engine": "cloud-ocr-stub", "latencyMs": 0,
-                    "degraded": not bool(text), "reason": "" if text else "NO_OCR_BACKEND",
-                })
+                self._send(*media_api.handle_ocr(data))
                 return
             if p == "/photo_associate":
                 text = data.get("text") or ""
