@@ -22,11 +22,20 @@ import time
 import urllib.error
 import urllib.request
 
+# ---- 两套端点（与 rag.py 对齐）------------------------------------------
+# 按量付费（sk- 开头）：公共兼容端点，模型最全（视觉/音频/omni 都在）
 DEFAULT_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# Token Plan 专属（sk-sp- 开头）：专属兼容端点，**只有文本类模型**
+TOKENPLAN_BASE = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+
 DEFAULT_OCR_MODEL = "qwen3.8-flash"
 DEFAULT_ASR_MODEL = "qwen3.8-omni-flash"   # 非流式音频输入（实测 90.7%）
 DEFAULT_FORMULA_MODEL = "qwen3-vl-plus"    # 公式→LaTeX（实测条目级 ≈93%）
 DEFAULT_LLM_MODEL = "qwen3.8-flash"
+
+# Token Plan 下可用的模型（见 backend/README.md「接入层」）；视觉/音频/omni 未见列出，
+# 所以专属 Key 下这些能力**可能不可用**——拿不到就照常降级，不伪造。
+TOKENPLAN_MODEL = "qwen3.8-flash"
 
 # 分类固定，避免同一句话今天归"结论"明天归"待办"
 SECTIONS = ["核心结论", "代码与复杂度", "我的疑问", "待办"]
@@ -38,7 +47,24 @@ LLM_TIMEOUT = 60
 
 
 def _env_key() -> str:
-    return (os.environ.get("DASHSCOPE_API_KEY") or "").strip()
+    """按优先级取 Key，与 rag.py 的 get_llm() 口径一致。
+
+    顺序：STUDYFLOW_TOKENPLAN_KEY（sk-sp- 专属）→ STUDYFLOW_BAILIAN_KEY（按量付费）
+          → DASHSCOPE_API_KEY（本项目早期变量名，保留兼容）
+    """
+    for name in ("STUDYFLOW_TOKENPLAN_KEY", "STUDYFLOW_BAILIAN_KEY", "DASHSCOPE_API_KEY"):
+        v = (os.environ.get(name) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def _env_base(key: str) -> str:
+    """Key 前缀决定端点：sk-sp- 必须配 Token Plan 专属地址，否则 401/403。"""
+    forced = (os.environ.get("DASHSCOPE_BASE_URL") or "").strip()
+    if forced:
+        return forced.rstrip("/")
+    return TOKENPLAN_BASE if key.startswith("sk-sp-") else DEFAULT_BASE
 
 
 class Qwen:
@@ -47,11 +73,20 @@ class Qwen:
     def __init__(self, key: str | None = None, base: str | None = None,
                  ocr_model: str | None = None, llm_model: str | None = None):
         self.key = (key if key is not None else _env_key()).strip()
-        self.base = (base or os.environ.get("DASHSCOPE_BASE_URL") or DEFAULT_BASE).rstrip("/")
-        self.ocr_model = ocr_model or os.environ.get("QWEN_OCR_MODEL") or DEFAULT_OCR_MODEL
-        self.asr_model = os.environ.get("QWEN_ASR_MODEL") or DEFAULT_ASR_MODEL
-        self.formula_model = os.environ.get("QWEN_FORMULA_MODEL") or DEFAULT_FORMULA_MODEL
-        self.llm_model = llm_model or os.environ.get("QWEN_LLM_MODEL") or DEFAULT_LLM_MODEL
+        self.base = (base or _env_base(self.key)).rstrip("/")
+        self.tokenplan = self.key.startswith("sk-sp-") or "token-plan" in self.base
+        # 专属端点只有文本类模型：视觉/音频模型名在那边可能不存在。
+        # 这里不硬编码猜测，而是把模型名留给环境变量覆盖，取不到就降级。
+        if self.tokenplan:
+            self.ocr_model = ocr_model or os.environ.get("QWEN_OCR_MODEL") or TOKENPLAN_MODEL
+            self.asr_model = os.environ.get("QWEN_ASR_MODEL") or TOKENPLAN_MODEL
+            self.formula_model = os.environ.get("QWEN_FORMULA_MODEL") or TOKENPLAN_MODEL
+            self.llm_model = llm_model or os.environ.get("QWEN_LLM_MODEL") or TOKENPLAN_MODEL
+        else:
+            self.ocr_model = ocr_model or os.environ.get("QWEN_OCR_MODEL") or DEFAULT_OCR_MODEL
+            self.asr_model = os.environ.get("QWEN_ASR_MODEL") or DEFAULT_ASR_MODEL
+            self.formula_model = os.environ.get("QWEN_FORMULA_MODEL") or DEFAULT_FORMULA_MODEL
+            self.llm_model = llm_model or os.environ.get("QWEN_LLM_MODEL") or DEFAULT_LLM_MODEL
 
     @property
     def available(self) -> bool:
