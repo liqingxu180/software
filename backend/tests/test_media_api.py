@@ -1,0 +1,76 @@
+"""media_api：字段名兼容（Android 客户端形态）与降级契约
+
+Android StudyFlowBridgeImpl.kt 发的是 snake_case：
+    {"image_ref": ..., "fallback_text": ..., "fallback_conf": 0.9}
+如果只读 imageRef/confidence，source 会变成 ""、confidence 掉到 0.5（误标黄）。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BACKEND = os.path.dirname(HERE)
+sys.path.insert(0, BACKEND)
+
+import media_api  # noqa: E402
+
+
+class TestAndroidPayloadCompatibility(unittest.TestCase):
+    def test_ocr_reads_snake_case_fields(self):
+        code, r = media_api.handle_ocr({
+            "image_ref": "content://media/external/images/1",
+            "fallback_text": "我打的回退文本",
+            "fallback_conf": 0.9,
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(r["source"], "content://media/external/images/1")
+        self.assertAlmostEqual(r["confidence"], 0.9, places=3)
+        self.assertEqual(r["text"], "我打的回退文本")
+        self.assertEqual(r["engine"], "cloud-ocr-stub")   # 没传图 → 降级
+        self.assertFalse(r["degraded"])                   # 有文本就不算降级
+
+    def test_ocr_camel_case_still_works(self):
+        code, r = media_api.handle_ocr({"imageRef": "x", "text": "t", "confidence": 0.7})
+        self.assertEqual(r["source"], "x")
+        self.assertAlmostEqual(r["confidence"], 0.7, places=3)
+
+    def test_ocr_no_text_is_degraded(self):
+        code, r = media_api.handle_ocr({})
+        self.assertEqual(code, 200)
+        self.assertTrue(r["degraded"])
+        self.assertEqual(r["reason"], "NO_OCR_BACKEND")
+        self.assertEqual(r["engine"], "cloud-ocr-stub")
+
+    def test_asr_snake_case_and_degrade(self):
+        code, r = media_api.handle_asr({"ref": "x", "fallback_text": "t",
+                                        "fallback_conf": 0.8})
+        self.assertEqual(code, 200)
+        self.assertEqual(r["engine"], "asr-postponed")
+        self.assertTrue(r["degraded"])
+        self.assertAlmostEqual(r["confidence"], 0.8, places=3)
+
+    def test_formula_without_image(self):
+        code, r = media_api.handle_formula({"image_ref": "x"})
+        self.assertEqual(code, 200)
+        self.assertTrue(r["degraded"])
+        self.assertEqual(r["engine"], "formula-no-image")
+        self.assertEqual(r["count"], 0)
+
+    def test_confidence_is_clamped(self):
+        _, r = media_api.handle_ocr({"text": "t", "confidence": 9})
+        self.assertEqual(r["confidence"], 1.0)
+        _, r = media_api.handle_ocr({"text": "t", "confidence": "abc"})
+        self.assertEqual(r["confidence"], 0.5)
+
+    def test_bad_base64_warns_but_never_500(self):
+        """坏 base64 → 不抛异常，走降级。"""
+        code, r = media_api.handle_ocr({"ref": "x", "image": "!!!not-base64!!!",
+                                        "text": "fb", "confidence": 0.3})
+        self.assertEqual(code, 200)
+        self.assertIn("engine", r)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

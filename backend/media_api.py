@@ -79,8 +79,10 @@ def _conf(v, default: float = 0.5) -> float:
 def handle_ocr(data: dict):
     """POST /ocr。有图真识别；`mode=local` 走端侧；否则兜底 stub（不伪造）。"""
     text = data.get("text") or data.get("fallback_text") or ""
-    conf = _conf(data.get("confidence", data.get("fallback_confidence", 0.5)))
-    src = data.get("imageRef") or data.get("ref") or ""
+    conf = _conf(data.get("confidence", data.get("fallback_confidence",
+                   data.get("fallback_conf", 0.5))))
+    src = (data.get("imageRef") or data.get("ref")
+           or data.get("image_ref") or "")
     img, mime = _extract_image(data, src)
     mode = str(data.get("mode") or "cloud").lower()
 
@@ -107,8 +109,10 @@ def handle_ocr(data: dict):
 def handle_asr(data: dict):
     """POST /asr。有音频真转写；否则回「语音后置」。"""
     text = data.get("text") or data.get("fallback_text") or ""
-    conf = _conf(data.get("confidence", data.get("fallback_confidence", 0.5)))
-    src = data.get("audioRef") or data.get("ref") or ""
+    conf = _conf(data.get("confidence", data.get("fallback_confidence",
+                   data.get("fallback_conf", 0.5))))
+    src = (data.get("audioRef") or data.get("ref")
+           or data.get("audio_ref") or data.get("image_ref") or "")
     au, fmt = _extract_audio(data, src)
     if au:
         got = llm.default_client().asr_audio(au, fmt)
@@ -123,7 +127,8 @@ def handle_asr(data: dict):
 
 def handle_formula(data: dict):
     """POST /formula。公式 → LaTeX（专用 prompt，与 /ocr 不同）。"""
-    src = data.get("imageRef") or data.get("ref") or ""
+    src = (data.get("imageRef") or data.get("ref")
+           or data.get("image_ref") or "")
     img, mime = _extract_image(data, src)
     if not img:
         return 200, {"latex": "", "items": [], "count": 0, "source": src,
