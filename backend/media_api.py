@@ -18,6 +18,11 @@ import base64
 import llm
 import ocr_local
 
+# 输入大小上限（base64 字符数）。超过直接降级，不解码、不外发。
+# 参考：一张 4K JPEG 约 1–2 MB → base64 约 1.4–2.7 MB；30 秒 wav 约 1.5 MB → base64 2 MB。
+MAX_IMAGE_B64 = 12 * 1024 * 1024      # 约 9 MB 原图
+MAX_AUDIO_B64 = 48 * 1024 * 1024      # 约 36 MB 原音频
+
 
 def _extract_image(data: dict, ref: str):
     """从请求里取出图片字节。取不到返回 (None, mime)，让调用方走兜底 stub。
@@ -83,6 +88,10 @@ def handle_ocr(data: dict):
                    data.get("fallback_conf", 0.5))))
     src = (data.get("imageRef") or data.get("ref")
            or data.get("image_ref") or "")
+    if isinstance(data.get("image"), str) and len(data["image"]) > MAX_IMAGE_B64:
+        return 200, {"text": text, "confidence": conf, "source": src,
+                     "engine": "ocr-too-large", "latencyMs": 0,
+                     "degraded": True, "reason": "IMAGE_TOO_LARGE"}
     img, mime = _extract_image(data, src)
     mode = str(data.get("mode") or "cloud").lower()
 
@@ -113,6 +122,10 @@ def handle_asr(data: dict):
                    data.get("fallback_conf", 0.5))))
     src = (data.get("audioRef") or data.get("ref")
            or data.get("audio_ref") or data.get("image_ref") or "")
+    if isinstance(data.get("audio"), str) and len(data["audio"]) > MAX_AUDIO_B64:
+        return 200, {"text": text, "confidence": conf, "source": src,
+                     "engine": "asr-too-large", "latencyMs": 0,
+                     "degraded": True, "reason": "AUDIO_TOO_LARGE"}
     au, fmt = _extract_audio(data, src)
     if au:
         got = llm.default_client().asr_audio(au, fmt)
@@ -129,6 +142,10 @@ def handle_formula(data: dict):
     """POST /formula。公式 → LaTeX（专用 prompt，与 /ocr 不同）。"""
     src = (data.get("imageRef") or data.get("ref")
            or data.get("image_ref") or "")
+    if isinstance(data.get("image"), str) and len(data["image"]) > MAX_IMAGE_B64:
+        return 200, {"latex": "", "items": [], "count": 0, "source": src,
+                     "engine": "formula-too-large", "latencyMs": 0,
+                     "degraded": True, "reason": "IMAGE_TOO_LARGE"}
     img, mime = _extract_image(data, src)
     if not img:
         return 200, {"latex": "", "items": [], "count": 0, "source": src,

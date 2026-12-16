@@ -72,5 +72,37 @@ class TestAndroidPayloadCompatibility(unittest.TestCase):
         self.assertIn("engine", r)
 
 
+class TestSizeGuards(unittest.TestCase):
+    """超大输入不应被解码/外发，应直接降级并给出明确 reason。"""
+
+    def test_ocr_image_too_large(self):
+        big = "A" * (media_api.MAX_IMAGE_B64 + 1)
+        code, r = media_api.handle_ocr({"image": big, "text": "fb", "confidence": 0.3})
+        self.assertEqual(code, 200)
+        self.assertTrue(r["degraded"])
+        self.assertEqual(r["reason"], "IMAGE_TOO_LARGE")
+        self.assertEqual(r["engine"], "ocr-too-large")
+
+    def test_formula_image_too_large(self):
+        big = "A" * (media_api.MAX_IMAGE_B64 + 1)
+        code, r = media_api.handle_formula({"image": big})
+        self.assertEqual(code, 200)
+        self.assertEqual(r["reason"], "IMAGE_TOO_LARGE")
+        self.assertEqual(r["count"], 0)
+
+    def test_asr_audio_too_large(self):
+        big = "A" * (media_api.MAX_AUDIO_B64 + 1)
+        code, r = media_api.handle_asr({"audio": big, "text": "fb"})
+        self.assertEqual(code, 200)
+        self.assertEqual(r["reason"], "AUDIO_TOO_LARGE")
+        self.assertEqual(r["engine"], "asr-too-large")
+
+    def test_just_under_limit_is_not_rejected_by_guard(self):
+        """低于上限不做拦截（后续可能因不是真图片而降级，但 reason 不应是 TOO_LARGE）。"""
+        code, r = media_api.handle_ocr({"image": "A" * 100, "text": "fb"})
+        self.assertEqual(code, 200)
+        self.assertNotEqual(r.get("reason"), "IMAGE_TOO_LARGE")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

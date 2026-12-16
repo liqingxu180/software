@@ -122,5 +122,68 @@ class TestDefaultClientIsModuleLevel(_Base):
         self.assertIsNotNone(llm.default_client().ocr_image)
 
 
+class TestFallbackModels(_Base):
+    """429/5xx 时按备用模型顺序重试；4xx 参数错不重试。"""
+
+    def _client(self, **kw):
+        os.environ["STUDYFLOW_BAILIAN_KEY"] = "sk-payg"
+        return llm.Qwen(**kw)
+
+    def test_try_lists_built_for_payg(self):
+        q = self._client()
+        self.assertEqual(q.ocr_models[0], q.ocr_model)
+        self.assertIn("qwen3-vl-plus", q.ocr_models)
+        self.assertIn("qwen3.5-omni-flash", q.asr_models)
+        self.assertIn("qwen3.5-ocr", q.formula_models)
+
+    def test_try_lists_built_for_tokenplan(self):
+        os.environ["STUDYFLOW_TOKENPLAN_KEY"] = "sk-sp-abc"
+        q = llm.Qwen()
+        self.assertEqual(q.ocr_models[0], llm.TOKENPLAN_MODEL)
+        self.assertIn("qwen3.8-max", q.ocr_models)
+        self.assertIn("deepseek-v4-pro", q.ocr_models)
+
+    def test_switches_model_on_429(self):
+        q = self._client()
+        calls = []
+
+        def fake_post(path, body, timeout):
+            calls.append(body["model"])
+            return (429, {"err": "rate"}, 1.0) if len(calls) == 1 else (200, {"ok": 1}, 1.0)
+
+        q._post = fake_post
+        code, data, ms, used = q._post_models(
+            "/chat/completions", lambda m: {"model": m}, ["m1", "m2"], 10)
+        self.assertEqual(code, 200)
+        self.assertEqual(used, "m2")
+        self.assertEqual(calls, ["m1", "m2"])
+
+    def test_does_not_retry_on_400(self):
+        q = self._client()
+        calls = []
+
+        def fake_post(path, body, timeout):
+            calls.append(body["model"])
+            return (400, {"err": "bad"}, 1.0)
+
+        q._post = fake_post
+        code, data, ms, used = q._post_models(
+            "/chat/completions", lambda m: {"model": m}, ["m1", "m2"], 10)
+        self.assertEqual(code, 400)
+        self.assertEqual(calls, ["m1"])      # 只试了一次
+
+    def test_all_models_fail_returns_last(self):
+        q = self._client()
+
+        def fake_post(path, body, timeout):
+            return (429, {"err": "rate"}, 1.0)
+
+        q._post = fake_post
+        code, data, ms, used = q._post_models(
+            "/chat/completions", lambda m: {"model": m}, ["m1", "m2"], 10)
+        self.assertEqual(code, 429)
+        self.assertEqual(used, "m2")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

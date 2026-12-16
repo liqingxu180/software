@@ -34,6 +34,13 @@ DEFAULT_ASR_MODEL = "qwen3.8-omni-flash"   # 非流式音频输入（实测 90.7
 DEFAULT_FORMULA_MODEL = "qwen3-vl-plus"    # 公式→LaTeX（实测条目级 ≈93%）
 DEFAULT_LLM_MODEL = "qwen3.8-flash"
 
+# 备用模型（仅在 429 限流 / 5xx 时切换；与 rag.py 的策略一致）
+TOKENPLAN_FALLBACKS = ["qwen3.8-max", "deepseek-v4-pro"]
+DEFAULT_OCR_FALLBACKS = ["qwen3-vl-plus"]
+DEFAULT_ASR_FALLBACKS = ["qwen3.5-omni-flash"]
+DEFAULT_FORMULA_FALLBACKS = ["qwen3.5-ocr", "qwen3.8-flash"]
+RETRY_BACKOFF = 1.2
+
 # Token Plan 下可用的模型（见 backend/README.md「接入层」）；视觉/音频/omni 未见列出，
 # 所以专属 Key 下这些能力**可能不可用**——拿不到就照常降级，不伪造。
 TOKENPLAN_MODEL = "qwen3.8-flash"
@@ -87,6 +94,10 @@ class Qwen:
             self.asr_model = os.environ.get("QWEN_ASR_MODEL") or DEFAULT_ASR_MODEL
             self.formula_model = os.environ.get("QWEN_FORMULA_MODEL") or DEFAULT_FORMULA_MODEL
             self.llm_model = llm_model or os.environ.get("QWEN_LLM_MODEL") or DEFAULT_LLM_MODEL
+        lb = TOKENPLAN_FALLBACKS if self.tokenplan else []
+        self.ocr_models = [self.ocr_model] + (lb or DEFAULT_OCR_FALLBACKS)
+        self.asr_models = [self.asr_model] + (lb or DEFAULT_ASR_FALLBACKS)
+        self.formula_models = [self.formula_model] + (lb or DEFAULT_FORMULA_FALLBACKS)
 
     @property
     def available(self) -> bool:
@@ -153,7 +164,9 @@ class Qwen:
             "max_tokens": 3000,
             "enable_thinking": False,   # OCR 也关：读图不需要长推理，实测可省一半延迟
         }
-        code, data, ms = self._post("/chat/completions", body, OCR_TIMEOUT)
+        code, data, ms, _used = self._post_models(
+            "/chat/completions", lambda m: {**body, "model": m},
+            self.ocr_models, OCR_TIMEOUT)
         if code != 200:
             return None
         try:
@@ -174,7 +187,26 @@ class Qwen:
         if conf != conf or conf < 0 or conf > 1:  # NaN / 越界
             conf = 0.85
         return {"text": text, "confidence": round(conf, 4),
-                "engine": f"qwen:{self.ocr_model}", "latencyMs": int(ms)}
+                "engine": f"qwen:{_used}", "latencyMs": int(ms)}
+
+    def _post_models(self, path: str, make_body, models: list[str],
+                     timeout: int) -> tuple[int, dict, float, str]:
+        """按 models 顺序尝试；只在 429/5xx 时换下一个（4xx 参数错不重试）。
+
+        返回 (code, data, ms, 实际用到的模型名)。
+        """
+        last = (0, {"err": "no-model"}, 0.0)
+        for i, m in enumerate(models):
+            code, data, ms = self._post(path, make_body(m), timeout)
+            last = (code, data, ms)
+            if code == 200:
+                return code, data, ms, m
+            retryable = code in (429, 500, 502, 503, 504) or code == -1
+            if retryable and i + 1 < len(models):
+                time.sleep(min(RETRY_BACKOFF * (i + 1), 4.0))
+                continue
+            return code, data, ms, m
+        return last[0], last[1], last[2], models[-1]
 
     # ---------------- 公式 → LaTeX ----------------
     def formula_latex(self, img_bytes: bytes, mime: str = "image/jpeg") -> dict | None:
@@ -206,7 +238,9 @@ class Qwen:
             "max_tokens": 2500,
             "enable_thinking": False,
         }
-        code, data, ms = self._post("/chat/completions", body, FORMULA_TIMEOUT)
+        code, data, ms, _used = self._post_models(
+            "/chat/completions", lambda m: {**body, "model": m},
+            self.formula_models, FORMULA_TIMEOUT)
         if code != 200:
             return None
         try:
@@ -238,7 +272,7 @@ class Qwen:
         if not items:
             return None
         return {"latex": raw, "items": items, "count": len(items),
-                "engine": f"qwen:{self.formula_model}", "latencyMs": int(ms)}
+                "engine": f"qwen:{_used}", "latencyMs": int(ms)}
 
     # ---------------- ASR ----------------
     def asr_audio(self, audio_bytes: bytes, fmt: str = "wav") -> dict | None:
@@ -272,7 +306,9 @@ class Qwen:
             "max_tokens": 4000,
             "enable_thinking": False,
         }
-        code, data, ms = self._post("/chat/completions", body, ASR_TIMEOUT)
+        code, data, ms, _used = self._post_models(
+            "/chat/completions", lambda m: {**body, "model": m},
+            self.asr_models, ASR_TIMEOUT)
         if code != 200:
             return None
         try:
@@ -284,7 +320,7 @@ class Qwen:
         # omni 不返回字级置信度，取保守默认值 0.85（落进标黄区下沿，
         # 让 UI 倾向提示核对 —— 实测 90.7% 意味着约每 10 字错 1 字）
         return {"text": text, "confidence": 0.85,
-                "engine": f"qwen:{self.asr_model}", "latencyMs": int(ms)}
+                "engine": f"qwen:{_used}", "latencyMs": int(ms)}
 
 
 # ---------------- 工厂 ----------------
