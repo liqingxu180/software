@@ -31,9 +31,18 @@ def _extract_image(data: dict, ref: str):
     **不下载 http(s) URL**（避免服务端 SSRF）。
     """
     raw = data.get("image") or ""
+    # 类型守卫：image 必须是 str。传 dict/list/int 时原样 .startswith() 会 AttributeError → 500
+    if not isinstance(raw, str):
+        raw = ""
     if raw:
         mime = data.get("mime") or "image/png"
-        body = raw.split(",", 1)[1] if raw.startswith("data:") else raw
+        if not isinstance(mime, str):
+            mime = "image/png"
+        if raw.startswith("data:"):
+            parts = raw.split(",", 1)      # 缺逗号时 len==1 → 取空串，不能 [1] 越界
+            body = parts[1] if len(parts) > 1 else ""
+        else:
+            body = raw
         if raw.startswith("data:") and ";" in raw:
             mime = raw[5:raw.index(";")]
         try:
@@ -53,10 +62,16 @@ def _extract_image(data: dict, ref: str):
 def _extract_audio(data: dict, ref: str):
     """从请求里取音频字节。取不到返回 (None, "wav")，让调用方走「语音后置」降级。"""
     raw = data.get("audio") or data.get("audio_data") or ""
+    if not isinstance(raw, str):
+        raw = ""
     if raw:
         fmt = str(data.get("format") or data.get("mime") or "wav")
         fmt = fmt.split("/")[-1].replace("x-wav", "wav").replace("mpeg", "mp3")
-        body = raw.split(",", 1)[1] if raw.startswith("data:") else raw
+        if raw.startswith("data:"):
+            parts = raw.split(",", 1)
+            body = parts[1] if len(parts) > 1 else ""
+        else:
+            body = raw
         if raw.startswith("data:") and ";" in raw:
             head = raw[5:raw.index(";")]
             fmt = head.split("/")[-1].replace("x-wav", "wav").replace("mpeg", "mp3")
@@ -75,10 +90,18 @@ def _extract_audio(data: dict, ref: str):
 
 
 def _conf(v, default: float = 0.5) -> float:
+    """归一置信度到 [0,1]。
+
+    ⚠️ NaN 必须当无效：`min(1.0, nan)` 在 Python 里返回 1.0，
+    不做这步的话 confidence=NaN 会被当成「满分置信」。inf 同理归到 1.0 可接受。
+    """
     try:
-        return max(0.0, min(1.0, float(v)))
+        f = float(v)
     except (TypeError, ValueError):
         return default
+    if f != f:          # NaN
+        return default
+    return max(0.0, min(1.0, f))
 
 
 def handle_ocr(data: dict):

@@ -104,5 +104,68 @@ class TestSizeGuards(unittest.TestCase):
         self.assertNotEqual(r.get("reason"), "IMAGE_TOO_LARGE")
 
 
+class TestMalformedPayloadTypes(unittest.TestCase):
+    """非字符串的媒体字段必须降级，不能抛异常（fuzz 发现过 AttributeError → 500）。"""
+
+    def test_image_wrong_types_never_raise(self):
+        for bad in ({"a": 1}, [1, 2], 12345, True, 3.14):
+            with self.subTest(bad=bad):
+                code, r = media_api.handle_ocr({"image": bad, "text": "fb",
+                                                "confidence": 0.4})
+                self.assertEqual(code, 200)
+                self.assertEqual(r["text"], "fb")
+                code, r = media_api.handle_formula({"image": bad})
+                self.assertEqual(code, 200)
+                self.assertEqual(r["count"], 0)
+
+    def test_audio_wrong_types_never_raise(self):
+        for bad in ({"a": 1}, [1], 999):
+            with self.subTest(bad=bad):
+                code, r = media_api.handle_asr({"audio": bad, "text": "fb"})
+                self.assertEqual(code, 200)
+                self.assertEqual(r["engine"], "asr-postponed")
+
+    def test_ref_wrong_types_never_raise(self):
+        for bad in ({"a": 1}, [1], 42):
+            with self.subTest(bad=bad):
+                code, r = media_api.handle_ocr({"ref": bad, "text": "fb"})
+                self.assertEqual(code, 200)
+                self.assertEqual(r["source"], "")   # 非 str 的 ref 不当作来源
+
+    def test_nan_confidence_is_default_not_one(self):
+        """NaN 不能被钳成 1.0（min(1.0, nan) 在 Python 里返回 1.0）。"""
+        code, r = media_api.handle_ocr({"text": "t", "confidence": float("nan")})
+        self.assertEqual(code, 200)
+        self.assertEqual(r["confidence"], 0.5)
+
+    def test_inf_confidence_clamped(self):
+        code, r = media_api.handle_ocr({"text": "t", "confidence": float("inf")})
+        self.assertLessEqual(r["confidence"], 1.0)
+
+
+class TestDataUrlMalformed(unittest.TestCase):
+    """畸形 data URL 不能抛（fuzz 抓到过 data:image/png;base64 缺逗号 → IndexError）。"""
+
+    def test_data_url_without_comma(self):
+        code, r = media_api.handle_ocr({"image": "data:image/png;base64",
+                                        "text": "fb"})
+        self.assertEqual(code, 200)
+        self.assertEqual(r["text"], "fb")
+
+    def test_data_url_empty_body(self):
+        code, r = media_api.handle_ocr({"image": "data:image/png;base64,",
+                                        "text": "fb"})
+        self.assertEqual(code, 200)
+
+    def test_audio_data_url_without_comma(self):
+        code, r = media_api.handle_asr({"audio": "data:audio/wav;base64"})
+        self.assertEqual(code, 200)
+        self.assertEqual(r["engine"], "asr-postponed")
+
+    def test_ref_data_url_without_comma(self):
+        code, r = media_api.handle_ocr({"ref": "data:image/png;base64", "text": "fb"})
+        self.assertEqual(code, 200)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
