@@ -466,7 +466,16 @@ def list_documents(course: str | None = None, kind: str | None = None,
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY doc_id LIMIT ?"
-    args.append(int(limit))
+    # ⚠️ SQLite 的 LIMIT -1 等于**不限制**（会返回全表）。
+    # 所以这里必须钳住：负数/非数字 → 走默认 200；上限 10000 防一次全量拉爆内存。
+    try:
+        lim = int(limit)
+    except (TypeError, ValueError):
+        lim = 200
+    if lim < 0:
+        lim = 200
+    lim = min(lim, 10000)
+    args.append(lim)
     conn = _connect()
     try:
         return [dict(r) for r in conn.execute(sql, args).fetchall()]

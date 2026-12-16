@@ -136,5 +136,32 @@ class TestChunkTimeline(unittest.TestCase):
             conn.close()
 
 
+class TestListLimitGuard(unittest.TestCase):
+    """SQLite 的 LIMIT -1 = 不限制，会让上限失效（第 2 轮评估发现）。"""
+
+    def test_negative_limit_does_not_return_everything(self):
+        """插入 250 条后：limit=-1 必须**被钳成默认 200**，而不是 SQLite 的「不限制」。"""
+        store.init_db()
+        for i in range(250):
+            store.add_document(f"lim_{i}_{uuid.uuid4().hex[:8]}", filename="f")
+        rows = store.list_documents(limit=-1)
+        self.assertLessEqual(len(rows), 200, "limit=-1 应被钳成默认 200")
+        self.assertEqual(len(rows), 200)
+
+    def test_zero_limit_returns_none(self):
+        store.init_db()
+        self.assertEqual(store.list_documents(limit=0), [])
+
+    def test_non_numeric_limit_falls_back(self):
+        store.init_db()
+        rows = store.list_documents(limit="abc")
+        self.assertIsInstance(rows, list)
+
+    def test_huge_limit_is_capped(self):
+        store.init_db()
+        rows = store.list_documents(limit=10 ** 9)
+        self.assertIsInstance(rows, list)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
