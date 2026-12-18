@@ -148,27 +148,14 @@ class Qwen:
     # ---------------- OCR ----------------
     def ocr_image(self, img_bytes: bytes, mime: str = "image/png") -> dict | None:
         """图片 → 文字。返回 {text, confidence, engine, latencyMs} 或 None（不可用/失败）。"""
-        if not self.available or not img_bytes:
+        res = self._vision_call(self.ocr_model, img_bytes, mime,
+            "把这张图片里的所有文字原样提取出来，保持原有换行与标点。"
+            '只输出 JSON：{"text":"提取到的全部文字","confidence":0到1之间的小数}'
+            "confidence 表示你对自己这次转写的把握。不要输出解释。",
+            3000, self.ocr_models, OCR_TIMEOUT)
+        if res is None:
             return None
-        b64 = base64.b64encode(img_bytes).decode()
-        body = {
-            "model": self.ocr_model,
-            "messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                {"type": "text", "text": (
-                    "把这张图片里的所有文字原样提取出来，保持原有换行与标点。"
-                    '只输出 JSON：{"text":"提取到的全部文字","confidence":0到1之间的小数}'
-                    "confidence 表示你对自己这次转写的把握。不要输出解释。"
-                )},
-            ]}],
-            "max_tokens": 3000,
-            "enable_thinking": False,   # OCR 也关：读图不需要长推理，实测可省一半延迟
-        }
-        code, data, ms, _used = self._post_models(
-            "/chat/completions", lambda m: {**body, "model": m},
-            self.ocr_models, OCR_TIMEOUT)
-        if code != 200:
-            return None
+        data, ms, _used = res
         try:
             raw = data["choices"][0]["message"]["content"]
         except Exception:  # noqa: BLE001
@@ -188,6 +175,45 @@ class Qwen:
             conf = 0.85
         return {"text": text, "confidence": round(conf, 4),
                 "engine": f"qwen:{_used}", "latencyMs": int(ms)}
+
+    def _b64_or_none(self, img_bytes: bytes) -> str | None:
+        """OCR/公式共用的守卫 + base64 编码（原先两处逐字重复）。"""
+        if not self.available or not img_bytes:
+            return None
+        return base64.b64encode(img_bytes).decode()
+
+    def _vision_call(self, model: str, img_bytes: bytes, mime: str, prompt: str,
+                     max_tokens: int, models: list[str], timeout: int):
+        """守卫 + base64 + 构造视觉请求 + 发请求（OCR/公式共用的整套样板）。
+
+        返回 (code, data, ms, used_model)，图片不可用时返回 None。
+        """
+        b64 = self._b64_or_none(img_bytes)
+        if b64 is None:
+            return None
+        body = self._vision_body(model, f"data:{mime};base64,{b64}", prompt, max_tokens)
+        code, data, ms, used = self._chat(body, models, timeout)
+        if code != 200:
+            return None
+        return data, ms, used
+
+    def _chat(self, body: dict, models: list[str], timeout: int):
+        """带备用模型的对话请求（三个能力共用，去掉重复的 lambda 样板）。"""
+        return self._post_models("/chat/completions", lambda m: {**body, "model": m},
+                                 models, timeout)
+
+    @staticmethod
+    def _vision_body(model: str, data_uri: str, prompt: str, max_tokens: int) -> dict:
+        """视觉请求体（OCR 与公式共用；两者只有 prompt 与 max_tokens 不同）。"""
+        return {
+            "model": model,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": data_uri}},
+                {"type": "text", "text": prompt},
+            ]}],
+            "max_tokens": max_tokens,
+            "enable_thinking": False,   # 读图/公式都不需要长推理，实测省一半延迟
+        }
 
     def _post_models(self, path: str, make_body, models: list[str],
                      timeout: int) -> tuple[int, dict, float, str]:
@@ -221,28 +247,15 @@ class Qwen:
         这一路天然需要人工核对，但**它是四类里唯一能自动数值验错的**：
         抽出的行列式/递推式可代入数值算一遍，算不得就是错的（见 A-W2-3 §二·十）。
         """
-        if not self.available or not img_bytes:
+        res = self._vision_call(self.formula_model, img_bytes, mime,
+            "这张图里有数学公式（可能是行列式、递推式、乘积等）。"
+            "请**只提取数学公式**，用 LaTeX 表示，按从上到下、从左到右的顺序逐条输出。"
+            "不要转写汉字正文和手写中文说明，只要公式本身。"
+            "每条公式占一行，前面标序号。不要加代码围栏。",
+            2500, self.formula_models, FORMULA_TIMEOUT)
+        if res is None:
             return None
-        b64 = base64.b64encode(img_bytes).decode()
-        body = {
-            "model": self.formula_model,
-            "messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                {"type": "text", "text": (
-                    "这张图里有数学公式（可能是行列式、递推式、乘积等）。"
-                    "请**只提取数学公式**，用 LaTeX 表示，按从上到下、从左到右的顺序逐条输出。"
-                    "不要转写汉字正文和手写中文说明，只要公式本身。"
-                    "每条公式占一行，前面标序号。不要加代码围栏。"
-                )},
-            ]}],
-            "max_tokens": 2500,
-            "enable_thinking": False,
-        }
-        code, data, ms, _used = self._post_models(
-            "/chat/completions", lambda m: {**body, "model": m},
-            self.formula_models, FORMULA_TIMEOUT)
-        if code != 200:
-            return None
+        data, ms, _used = res
         try:
             raw = data["choices"][0]["message"]["content"].strip()
         except Exception:  # noqa: BLE001
@@ -306,9 +319,7 @@ class Qwen:
             "max_tokens": 4000,
             "enable_thinking": False,
         }
-        code, data, ms, _used = self._post_models(
-            "/chat/completions", lambda m: {**body, "model": m},
-            self.asr_models, ASR_TIMEOUT)
+        code, data, ms, _used = self._chat(body, self.asr_models, ASR_TIMEOUT)
         if code != 200:
             return None
         try:

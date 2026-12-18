@@ -24,6 +24,30 @@ MAX_IMAGE_B64 = 12 * 1024 * 1024      # 约 9 MB 原图
 MAX_AUDIO_B64 = 48 * 1024 * 1024      # 约 36 MB 原音频
 
 
+def _data_uri(raw: str) -> tuple[str, str]:
+    """把 data: URL 拆成 (mime, base64 体)；不是 data: URL 则原样返回 ("", raw)。
+
+    这里就是上一轮那个 bug 的唯一修复点：**缺逗号不能越界**。
+    """
+    if not raw.startswith("data:"):
+        return "", raw
+    head, sep, body = raw.partition(",")
+    if not sep:
+        body = ""
+    mime = ""
+    if ";" in head:
+        mime = head[5:head.index(";")]
+    elif len(head) > 5:
+        mime = head[5:]
+    return mime, body
+
+
+def _short_type(mime: str) -> str:
+    """image/jpeg → jpeg，audio/x-wav → wav，audoi/mpeg → mp3"""
+    t = (mime or "").split("/")[-1].strip().lower()
+    return t.replace("x-wav", "wav").replace("mpeg", "mp3") or ""
+
+
 def _extract_image(data: dict, ref: str):
     """从请求里取出图片字节。取不到返回 (None, mime)，让调用方走兜底 stub。
 
@@ -31,29 +55,23 @@ def _extract_image(data: dict, ref: str):
     **不下载 http(s) URL**（避免服务端 SSRF）。
     """
     raw = data.get("image") or ""
-    # 类型守卫：image 必须是 str。传 dict/list/int 时原样 .startswith() 会 AttributeError → 500
-    if not isinstance(raw, str):
+    if not isinstance(raw, str):      # dict/list/int 直接 .startswith() 会 AttributeError
         raw = ""
     if raw:
         mime = data.get("mime") or "image/png"
         if not isinstance(mime, str):
             mime = "image/png"
-        if raw.startswith("data:"):
-            parts = raw.split(",", 1)      # 缺逗号时 len==1 → 取空串，不能 [1] 越界
-            body = parts[1] if len(parts) > 1 else ""
-        else:
-            body = raw
-        if raw.startswith("data:") and ";" in raw:
-            mime = raw[5:raw.index(";")]
+        m, body = _data_uri(raw)
+        if m:
+            mime = m
         try:
             return base64.b64decode(body, validate=False), mime
         except Exception:  # noqa: BLE001
             return None, mime
     if isinstance(ref, str) and ref.startswith("data:image/"):
+        m, body = _data_uri(ref)
         try:
-            head, body = ref.split(",", 1)
-            mime = head[5:head.index(";")]
-            return base64.b64decode(body, validate=False), mime
+            return base64.b64decode(body, validate=False), m or "image/png"
         except Exception:  # noqa: BLE001
             return None, "image/png"
     return None, "image/png"
@@ -65,28 +83,31 @@ def _extract_audio(data: dict, ref: str):
     if not isinstance(raw, str):
         raw = ""
     if raw:
-        fmt = str(data.get("format") or data.get("mime") or "wav")
-        fmt = fmt.split("/")[-1].replace("x-wav", "wav").replace("mpeg", "mp3")
-        if raw.startswith("data:"):
-            parts = raw.split(",", 1)
-            body = parts[1] if len(parts) > 1 else ""
-        else:
-            body = raw
-        if raw.startswith("data:") and ";" in raw:
-            head = raw[5:raw.index(";")]
-            fmt = head.split("/")[-1].replace("x-wav", "wav").replace("mpeg", "mp3")
+        fmt = _short_type(str(data.get("format") or data.get("mime") or "wav")) or "wav"
+        m, body = _data_uri(raw)
+        if m:
+            fmt = _short_type(m) or ("wav" if "audio" in m else fmt)
         try:
-            return base64.b64decode(body, validate=False), fmt or "wav"
+            return base64.b64decode(body, validate=False), fmt
         except Exception:  # noqa: BLE001
             return None, "wav"
     if isinstance(ref, str) and ref.startswith("data:audio/"):
+        m, body = _data_uri(ref)
         try:
-            head, body = ref.split(",", 1)
-            fmt = head[5:head.index(";")].split("/")[-1].replace("x-wav", "wav").replace("mpeg", "mp3")
-            return base64.b64decode(body, validate=False), fmt or "wav"
+            return base64.b64decode(body, validate=False), _short_type(m) or "wav"
         except Exception:  # noqa: BLE001
             return None, "wav"
     return None, "wav"
+
+
+def _text_result(got: dict, src: str, default_engine: str = "qwen") -> dict:
+    """OCR/ASR 成功路径的统一返回体（原来两处逐字重复）。"""
+    return {"text": str(got.get("text") or ""),
+            "confidence": _conf(got.get("confidence")),
+            "source": src,
+            "engine": got.get("engine") or default_engine,
+            "latencyMs": int(got.get("latencyMs") or 0),
+            "degraded": False}
 
 
 def _conf(v, default: float = 0.5) -> float:
@@ -121,17 +142,13 @@ def _handle_ocr_body(data: dict):
     if img and mode == "local":
         got = ocr_local.ocr_local(img, ".png" if "png" in mime else ".jpg")
         if got and got.get("text"):
-            return 200, {"text": str(got.get("text") or ""), "confidence": _conf(got.get("confidence")),
-                         "source": src, "engine": got.get("engine") or "on-device",
-                         "latencyMs": int(got.get("latencyMs") or 0), "degraded": False}
+            return 200, _text_result(got, src, "on-device")
         # 端侧不可用/失败 → 落到云端
 
     if img:
         got = llm.default_client().ocr_image(img, mime)
         if got and got.get("text"):
-            return 200, {"text": str(got.get("text") or ""), "confidence": _conf(got.get("confidence")),
-                         "source": src, "engine": got.get("engine") or "qwen",
-                         "latencyMs": int(got.get("latencyMs") or 0), "degraded": False}
+            return 200, _text_result(got, src)
 
     return 200, {"text": text, "confidence": conf, "source": src,
                  "engine": "cloud-ocr-stub", "latencyMs": 0,
@@ -153,9 +170,7 @@ def _handle_asr_body(data: dict):
     if au:
         got = llm.default_client().asr_audio(au, fmt)
         if got and got.get("text"):
-            return 200, {"text": str(got.get("text") or ""), "confidence": _conf(got.get("confidence")),
-                         "source": src, "engine": got.get("engine") or "qwen",
-                         "latencyMs": int(got.get("latencyMs") or 0), "degraded": False}
+            return 200, _text_result(got, src)
     return 200, {"text": text, "confidence": conf, "source": src,
                  "engine": "asr-postponed", "latencyMs": 0,
                  "degraded": True, "reason": "ASR_POSTPONED"}
