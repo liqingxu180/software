@@ -43,6 +43,7 @@ import rag
 import scoring
 import scheduler
 import store
+import study_api
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEED_DIR = os.path.join(HERE, "seed")
@@ -573,6 +574,10 @@ class Handler(BaseHTTPRequestHandler):
                 hist = scheduler.list_config_history(limit=limit)
                 self._send(200, {"history": hist, "count": len(hist)})
                 return
+            out = study_api.handle_get(p, q)
+            if out is not None:
+                self._send(*out)
+                return
             self._error(404, "not_found", f"no route {u.path}", "ROUTE")
 
         self._safe(run)
@@ -855,6 +860,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(400, "bad_engine", str(e), "REQUEST")
                     return
                 self._send(200, {**res, "degraded": False})
+                return
+            out = study_api.handle_post(p, data)
+            if out is not None:
+                self._send(*out)
                 return
             self._error(404, "not_found", f"no route {u.path}", "ROUTE")
 

@@ -290,6 +290,10 @@ def ingest_file(path: str, **meta) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         text = f.read()
     doc_id = meta.pop("doc_id", None) or os.path.splitext(os.path.basename(path))[0]
+    # ⚠️ importance 是 knowledge_point 表的字段，ingest_document 没有这个参数。
+    # server.SEED_META 把它一起传进来（B3 提交 918e81d 加入），空库首次启动会
+    # TypeError 直接起不来（已有数据的库因为 chunks>0 跳过种子，才没暴露）。
+    meta.pop("importance", None)
     return ingest_document(doc_id, text, **meta)
 
 
@@ -997,3 +1001,146 @@ def consume_task_intents(course: str, task_id: str) -> int:
         count = cur.rowcount
     conn.close()
     return count
+
+
+# ===== 苏格拉底四步 / 作业模式（产品规格 §2 §3）==============================
+
+def _jload(raw, default=None):
+    try:
+        return json.loads(raw) if raw else (default if default is not None else {})
+    except Exception:  # noqa: BLE001
+        return default if default is not None else {}
+
+
+def add_socratic(sid: str, course: str = "", chapter: str = "", kp_id: str = "",
+                 kp_name: str = "", step: str = "diagnose", probe_count: int = 0,
+                 payload=None) -> str:
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            conn.execute(
+                "INSERT INTO socratic_session (id,course,chapter,kp_id,kp_name,step,probe_count,payload)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (sid, course or "", chapter or "", kp_id or "", kp_name or "", step or "diagnose",
+                 int(probe_count or 0), json.dumps(payload or {}, ensure_ascii=False)))
+            conn.commit()
+        return sid
+    finally:
+        conn.close()
+
+
+def get_socratic(sid: str) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM socratic_session WHERE id=?", (sid,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def save_socratic(sid: str, **patch) -> bool:
+    cols = {k: v for k, v in patch.items()
+            if k in ("step", "probe_count", "payload", "course", "chapter", "kp_id", "kp_name")}
+    if not cols:
+        return False
+    if "payload" in cols and not isinstance(cols["payload"], str):
+        cols["payload"] = json.dumps(cols["payload"], ensure_ascii=False)
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            sets = ", ".join(f"{k}=?" for k in cols)
+            cur = conn.execute(f"UPDATE socratic_session SET {sets} WHERE id=?",
+                               list(cols.values()) + [sid])
+            conn.commit()
+            return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def add_hole_card(hid: str, course: str = "", chapter: str = "", kp_id: str = "",
+                  kp_name: str = "", summary: str = "", evidence=None,
+                  status: str = "open", created_at: str = "") -> str:
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            conn.execute(
+                "INSERT INTO hole_card (id,course,chapter,kp_id,kp_name,summary,evidence,status,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (hid, course or "", chapter or "", kp_id or "", kp_name or "", summary or "",
+                 json.dumps(evidence or {}, ensure_ascii=False), status or "open", created_at or ""))
+            conn.commit()
+        return hid
+    finally:
+        conn.close()
+
+
+def list_hole_cards(course: str | None = None, status: str | None = None,
+                    limit: int = 200) -> list[dict]:
+    sql, args = "SELECT * FROM hole_card", []
+    where = []
+    if course:
+        where.append("course=?")
+        args.append(course)
+    if status:
+        where.append("status=?")
+        args.append(status)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+    try:
+        lim = int(limit)
+    except (TypeError, ValueError):
+        lim = 200
+    if lim < 0:
+        lim = 200
+    args.append(min(lim, 5000))
+    conn = _connect()
+    try:
+        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+    finally:
+        conn.close()
+
+
+def add_assignment_session(aid: str, question: str = "", answer_key: str = "",
+                           mode: str = "A", attempts: int = 0, payload=None,
+                           created_at: str = "") -> str:
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            conn.execute(
+                "INSERT INTO assignment_session (id,question,answer_key,mode,attempts,payload,created_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (aid, question or "", answer_key or "", mode or "A", int(attempts or 0),
+                 json.dumps(payload or {}, ensure_ascii=False), created_at or ""))
+            conn.commit()
+        return aid
+    finally:
+        conn.close()
+
+
+def get_assignment_session(aid: str) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM assignment_session WHERE id=?", (aid,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def save_assignment_session(aid: str, **patch) -> bool:
+    cols = {k: v for k, v in patch.items()
+            if k in ("mode", "attempts", "payload", "question", "answer_key")}
+    if not cols:
+        return False
+    if "payload" in cols and not isinstance(cols["payload"], str):
+        cols["payload"] = json.dumps(cols["payload"], ensure_ascii=False)
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            sets = ", ".join(f"{k}=?" for k in cols)
+            cur = conn.execute(f"UPDATE assignment_session SET {sets} WHERE id=?",
+                               list(cols.values()) + [aid])
+            conn.commit()
+            return cur.rowcount > 0
+    finally:
+        conn.close()

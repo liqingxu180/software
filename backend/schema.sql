@@ -156,3 +156,38 @@ CREATE TABLE IF NOT EXISTS review_intent (
   UNIQUE (kp_id, kind, scope)
 );
 CREATE INDEX IF NOT EXISTS idx_review_intent_active ON review_intent(kind, scope);
+
+-- ===== 苏格拉底四步（产品规格 §2）=====
+CREATE TABLE IF NOT EXISTS socratic_session (
+  id          TEXT PRIMARY KEY,
+  course      TEXT DEFAULT '',
+  chapter     TEXT DEFAULT '',
+  kp_id       TEXT DEFAULT '',
+  kp_name     TEXT DEFAULT '',
+  step        TEXT DEFAULT 'diagnose',   -- diagnose → probe → threshold → card
+  probe_count INTEGER DEFAULT 0,
+  payload     TEXT DEFAULT '{}'          -- JSON：questions / answers / probes / history
+);
+
+CREATE TABLE IF NOT EXISTS hole_card (
+  id          TEXT PRIMARY KEY,
+  course      TEXT DEFAULT '',
+  chapter     TEXT DEFAULT '',
+  kp_id       TEXT DEFAULT '',
+  kp_name     TEXT DEFAULT '',
+  summary     TEXT DEFAULT '',
+  evidence    TEXT DEFAULT '{}',
+  status      TEXT DEFAULT 'open',       -- open / fixed
+  created_at  TEXT DEFAULT ''
+);
+
+-- ===== 四级作业模式 A–D（产品规格 §3）=====
+CREATE TABLE IF NOT EXISTS assignment_session (
+  id          TEXT PRIMARY KEY,
+  question    TEXT DEFAULT '',
+  answer_key  TEXT DEFAULT '',
+  mode        TEXT DEFAULT 'A',
+  attempts    INTEGER DEFAULT 0,
+  payload     TEXT DEFAULT '{}',
+  created_at  TEXT DEFAULT ''
+);
