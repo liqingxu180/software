@@ -47,7 +47,7 @@ python -m unittest discover -s backend/tests
 #   B07 confidence 返回 / P02 二进制向量兼容读 / E01–E05 HTTP 层契约（临时端口）
 ```
 
-当前状态：**285 passed**（2026-12-06 复核，含多模态/文档/调度/评分等）。测试库写在 `backend/data/test-*.sqlite3` / `s4s5-*.sqlite3`，跑完自动删除。
+当前状态：**328 passed**（2026-12-06 复核，含多模态/文档/调度/评分等）。测试库写在 `backend/data/test-*.sqlite3` / `s4s5-*.sqlite3`，跑完自动删除。
 
 ## 接口清单
 

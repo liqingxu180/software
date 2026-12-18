@@ -102,6 +102,24 @@ def main():
     check("/structure 200 且有 sections",
           s == 200 and isinstance(b.get("sections"), list), f"engine={b.get('engine')}")
 
+    # 3b. 新接口：苏格拉底四步 / 四级作业模式 / 漏洞卡 / 出题排序
+    s, b = post(base, "/socratic/start",
+                {"course": "冒烟课", "kp_name": "冒烟点", "n": 3})
+    ok = s == 200 and b.get("step") == "diagnose" and len(b.get("questions") or []) == 3
+    check("/socratic/start 3 个诊断题", ok, f"step={b.get('step')}")
+
+    s, b = post(base, "/assignment/start", {"question": "冒烟题"})
+    ok = s == 200 and b.get("mode") in ("A", "B", "C")
+    check("/assignment/start 默认 A/B/C", ok, f"mode={b.get('mode')}")
+
+    s, b = get(base, "/hole_cards")
+    ok = s == 200 and isinstance(b.get("cards"), list)
+    check("/hole_cards 返回列表", ok, f"count={b.get('count')}")
+
+    s, b = get(base, "/review/ranking")
+    ok = s == 200 and isinstance(b, dict)
+    check("/review/ranking 200 不 5xx", ok, f"HTTP {s}")
+
     # 4. 超大输入守卫（不真的发 12MB，发个 20MB 的 —— 服务端应直接拒而不解码）
     big = "A" * (13 * 1024 * 1024)
     s, b = post(base, "/ocr", {"image": big})

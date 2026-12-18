@@ -58,7 +58,8 @@ python deploy/smoke_test.py --base http://127.0.0.1:8000
 ```
 
 冒烟覆盖：`/health`、`/stats`、`/search`、`/ocr`、`/asr`、`/formula`、
-`/structure`、`/review/ranking` —— 并断言**无 Key 时正确降级（不是 500）**。
+`/structure`、`/review/ranking`、`/socratic/start`、`/assignment/start`、`/hole_cards`
+—— 并断言**无 Key 时正确降级（不是 500）**。
 
 ---
 
@@ -104,7 +105,7 @@ docker compose -f deploy/docker-compose.yml up -d
 docker compose -f deploy/docker-compose.yml logs -f
 ```
 
-- 数据卷：`deploy/data`（映射到容器内 `/app/backend/data`）
+- 数据卷：`deploy/data`（**首次 `docker compose up` 时自动创建**）→ 容器内 `/app/backend/data`
 - 密钥：`cp deploy/.env.example deploy/.env` 再填（compose 默认读 compose 文件同目录的 `.env`）；
   `.env` 已在 `.gitignore` 里。也可以用 `docker compose --env-file <文件>` 指定。
 - 镜像基于 `python:3.11-slim`，**没有任何 pip 依赖**，启动很快
