@@ -24,6 +24,15 @@ MAX_IMAGE_B64 = 12 * 1024 * 1024      # 约 9 MB 原图
 MAX_AUDIO_B64 = 48 * 1024 * 1024      # 约 36 MB 原音频
 
 
+def _src_of(data: dict, *keys: str) -> str:
+    """按顺序取第一个非空字符串作为溯源名；非字符串一律跳过（不产生对象）。"""
+    for k in keys:
+        v = data.get(k)
+        if isinstance(v, str) and v:
+            return v
+    return ""
+
+
 def _data_uri(raw: str) -> tuple[str, str]:
     """把 data: URL 拆成 (mime, base64 体)；不是 data: URL 则原样返回 ("", raw)。
 
@@ -130,10 +139,7 @@ def _handle_ocr_body(data: dict):
     text = data.get("text") or data.get("fallback_text") or ""
     conf = _conf(data.get("confidence", data.get("fallback_confidence",
                    data.get("fallback_conf", 0.5))))
-    src = (data.get("imageRef") or data.get("ref")
-           or data.get("image_ref") or "")
-    if not isinstance(src, str):
-        src = ""          # 非字符串（dict/list/int）不当作来源，也避免 JSON 里出现对象
+    src = _src_of(data, "imageRef", "ref", "image_ref")
 
     if isinstance(data.get("image"), str) and len(data["image"]) > MAX_IMAGE_B64:
         return 200, {"text": text, "confidence": conf, "source": src,
@@ -163,10 +169,7 @@ def _handle_asr_body(data: dict):
     text = data.get("text") or data.get("fallback_text") or ""
     conf = _conf(data.get("confidence", data.get("fallback_confidence",
                    data.get("fallback_conf", 0.5))))
-    src = (data.get("audioRef") or data.get("ref")
-           or data.get("audio_ref") or data.get("image_ref") or "")
-    if not isinstance(src, str):
-        src = ""
+    src = _src_of(data, "audioRef", "ref", "audio_ref", "image_ref")
     if isinstance(data.get("audio"), str) and len(data["audio"]) > MAX_AUDIO_B64:
         return 200, {"text": text, "confidence": conf, "source": src,
                      "engine": "asr-too-large", "latencyMs": 0,
@@ -183,10 +186,7 @@ def _handle_asr_body(data: dict):
 
 def _handle_formula_body(data: dict):
     """POST /formula。公式 → LaTeX（专用 prompt，与 /ocr 不同）。"""
-    src = (data.get("imageRef") or data.get("ref")
-           or data.get("image_ref") or "")
-    if not isinstance(src, str):
-        src = ""          # 非字符串（dict/list/int）不当作来源，也避免 JSON 里出现对象
+    src = _src_of(data, "imageRef", "ref", "image_ref")
 
     if isinstance(data.get("image"), str) and len(data["image"]) > MAX_IMAGE_B64:
         return 200, {"latex": "", "items": [], "count": 0, "source": src,
