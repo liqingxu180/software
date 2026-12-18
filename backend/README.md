@@ -47,7 +47,7 @@ python -m unittest discover -s backend/tests
 #   B07 confidence 返回 / P02 二进制向量兼容读 / E01–E05 HTTP 层契约（临时端口）
 ```
 
-当前状态：**388 passed**（2026-12-18 复核，含多模态/文档/调度/评分/审核回归等）。测试库写在 `backend/data/test-*.sqlite3` / `s4s5-*.sqlite3`，跑完自动删除。
+当前状态：**396 passed**（2026-12-18 复核，含多模态/文档/调度/评分/审核回归等）。测试库写在 `backend/data/test-*.sqlite3` / `s4s5-*.sqlite3`，跑完自动删除。
 
 ## 接口清单
 
@@ -77,6 +77,18 @@ python -m unittest discover -s backend/tests
 | GET / POST | `/mastery_records` | 错题/掌握度列表（默认隐藏 `revoked=1`）/ 新建 |
 | PUT / PATCH / DELETE | `/mastery_records/<id>` | 更新（PATCH `{"revoked":true}` 即撤销）/ 删除 |
 | POST | `/mastery_records/auto_capture` | body 必须含 `kp_id` + `reason` → `{id, reason, revoked:false, ...}`；**可解释、可撤销、可修正** |
+
+### 其它已实现路由（S4–S7 队友交付｜路径索引）
+
+> 2026-12-18 复核发现接口表缺这批（代码有、README 无）。这里只做**路径索引**，不重复字段说明。
+
+| 组 | 路径 |
+|---|---|
+| 知识图谱 | `/knowledge_graph`、`/knowledge_graph/export`、`/knowledge_point_relations` |
+| 出题与复习 | `/review/ranking`、`/review/logs`、`/review/intents`、`/review/intents/revoke`、`/review/quiz`、`/review/card`、`/review/register`、`/review/rate`、`/review/due`、`/review/history`、`/review/shadow`、`/review/config`、`/review/config/history`、`/review/mode` |
+| FSRS 调度 | `/scheduler/status`、`/scheduler/register`、`/scheduler/card`、`/scheduler/review`、`/scheduler/due`、`/scheduler/shadow`、`/scheduler/history`、`/scheduler/engine`、`/scheduler/preview`、`/scheduler/config_history` |
+
+（字段/请求示例见 `docs/A-W2-4_*`、`docs/S6开工包_*` 与对应模块；本表只保证「路由能被找到」。）
 
 错误响应统一 `{error, message, degraded:true, reason}`，不把栈丢给前端。`204/304` 响应不带 body（Content-Length: 0）。
 
@@ -121,7 +133,7 @@ python -m unittest discover -s backend/tests
 | `llm.py` | 多模态客户端（两套 Key 按能力选择；429/5xx 重试；公式围栏清洗） |
 | `ocr_local.py` | 端侧 OCR（Windows.Media.Ocr 常驻 worker，稳态 121 ms） |
 | `document` 表 / `chunk.start_ms,end_ms` | 源文件登记（`/ingest` 自动写 filename/path/mime/kind/bytes+sha256）+ 音视频可溯源（`chunk.start_ms/end_ms` 目前仅 schema 预留） |
-| `tests/test_media_api.py` / `test_study_api.py` / `test_audit_fixes.py` | 26 / 47 / 56 个多模态、状态机与 2026-12-18 审核/复核回归用例 |
+| `tests/test_media_api.py` / `test_study_api.py` / `test_audit_fixes.py` | 26 / 47 / 64 个多模态、状态机与 2026-12-18 审核/复核回归用例 |
 | `tests/test_structure_llm.py` | **13** 个 `/structure` 真 LLM 用例（全 mock，无网络/DB；src 本地铁律、降级、JSON 围栏） |
 | `seed/` | 两份样例资料（理工 + 人文，跨专业场景） |
 

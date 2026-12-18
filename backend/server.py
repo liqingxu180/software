@@ -347,6 +347,85 @@ def _env_max_body() -> int:
     return v
 
 
+def _ref_error(data: dict):
+    """校验请求里给出的外键是否真实存在（第 22 轮：非法外键会 IntegrityError → 500）。
+
+    只校验**非空字符串**的 kp_id / qid；返回 (field, value) 或 None。
+    """
+    if "kp_id" in data:
+        kp = data.get("kp_id")
+        if isinstance(kp, str) and kp and not store.get_knowledge_point(kp):
+            return "kp_id", kp
+    if "qid" in data:
+        q = data.get("qid")
+        if isinstance(q, str) and q and not store.get_question(q):
+            return "qid", q
+    return None
+
+
+# 第 26 轮（类型矩阵）：POST 字段类型白名单。非法类型 → 400，避免 sqlite 绑定错误 /
+# float/int 转换错误 → 500；str 字段的 null 归一为空串（knowledge_point 的
+# course/chapter/name 是 NOT NULL，传 null 会 IntegrityError）。
+_POST_FIELD_TYPES = {
+    "/knowledge_points": {
+        "id": "str", "course": "str", "chapter": "str", "name": "str",
+        "prereq": "str", "related_courses": "str", "difficulty": "str",
+        "source": "str", "version": "str",
+    },
+    "/questions": {
+        "id": "str", "kp_id": "str", "stem": "str", "qtype": "str",
+        "difficulty": "str", "source": "str", "version": "str",
+    },
+    "/mastery_records": {
+        "kp_id": "str", "qid": "str", "note": "str", "wrong_answer": "str",
+        "error_type": "str", "difficulty": "str", "first_cause": "str",
+        "mastery_status": "str", "reason": "str",
+        "correct": "bool", "score": "num", "stuck_sec": "int",
+        "review_count": "int", "revoked": "int",
+    },
+    "/mastery_records/auto_capture": {
+        "kp_id": "str", "reason": "str", "qid": "str", "wrong_answer": "str",
+        "error_type": "str", "first_cause": "str", "difficulty": "str",
+        "note": "str", "score": "num",
+    },
+    "/knowledge_point_relations": {
+        "src_kp_id": "str", "dst_kp_id": "str", "edge_type": "str",
+        "source": "str", "course_id": "str", "weight": "num",
+    },
+    "/photo_associate": {"text": "str"},
+    "/review/register": {"card_id": "str", "due_at": "str"},
+    "/review/mode": {"engine": "str", "reason": "str"},
+    "/scheduler/register": {"card_id": "str", "due_at": "str"},
+    "/scheduler/engine": {"engine": "str"},
+}
+
+
+def _post_type_error(path: str, data: dict):
+    """返回类型错误描述或 None；str 字段的 None 会被原地归一成 \"\"。"""
+    spec = _POST_FIELD_TYPES.get(path)
+    if not spec:
+        return None
+    for k, kind in spec.items():
+        if k not in data:
+            continue
+        v = data[k]
+        if kind == "str":
+            if v is None:
+                data[k] = ""
+            elif not isinstance(v, str):
+                return f"{k} should be a string"
+        elif kind == "bool":
+            if v is not None and not isinstance(v, bool):
+                return f"{k} should be a boolean"
+        elif kind == "num":
+            if v is not None and not isinstance(v, (int, float)):
+                return f"{k} should be a number"
+        elif kind == "int":
+            if v is not None and not isinstance(v, int):
+                return f"{k} should be an integer"
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "StudyFlowBackend/0.4"
     # H8：连接级超时（秒）—— 防止慢连接无限占住 ThreadingHTTPServer 的线程
@@ -645,6 +724,10 @@ class Handler(BaseHTTPRequestHandler):
             if data is None:
                 return
             p = u.path.rstrip("/") or "/"
+            _type_err = _post_type_error(p, data)
+            if _type_err:
+                self._error(400, "bad_field_type", _type_err, "REQUEST")
+                return
             if p == "/search":
                 self._do_search(
                     data.get("query") or data.get("q") or "",
@@ -652,9 +735,19 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             if p == "/ingest":
+                # 第 25 轮（类型矩阵）：非字符串会把 sqlite 绑定 / rag.chunk_text 打崩 → 500
                 if not data.get("text"):
                     self._error(400, "missing_text", "text is required", "REQUEST")
                     return
+                if not isinstance(data["text"], str):
+                    self._error(400, "bad_field_type", "text must be a string", "REQUEST")
+                    return
+                for _k in ("doc_id", "kp_id", "course", "chapter", "kp_name", "difficulty",
+                           "source", "version", "filename", "path", "mime", "kind"):
+                    _v = data.get(_k)
+                    if _v is not None and not isinstance(_v, str):
+                        self._error(400, "bad_field_type", f"{_k} must be a string", "REQUEST")
+                        return
                 doc_id = data.get("doc_id") or "doc"
                 kp_id = data.get("kp_id", "")
                 if kp_id:
@@ -846,12 +939,24 @@ class Handler(BaseHTTPRequestHandler):
                 if not qid or not data.get("stem"):
                     self._error(400, "missing_fields", "id and stem are required", "REQUEST")
                     return
+                # 第 26 轮：重复 id 以前直接 UNIQUE → 500；改成 409
+                if store.get_question(qid):
+                    self._error(409, "already_exists", f"question {qid} already exists", "REQUEST")
+                    return
+                _ref = _ref_error({"kp_id": data.get("kp_id", "")})
+                if _ref:
+                    self._error(400, "unknown_ref", f"{_ref[0]} does not exist: {_ref[1]}", "REQUEST")
+                    return
                 store.add_question(qid, data.get("kp_id", ""), data["stem"],
                                    qtype=data.get("qtype", ""), difficulty=data.get("difficulty", ""),
                                    source=data.get("source", ""), version=data.get("version", "v1"))
                 self._send(201, {"id": qid, "ok": True, "degraded": False})
                 return
             if p == "/mastery_records":
+                _ref = _ref_error(data)
+                if _ref:
+                    self._error(400, "unknown_ref", f"{_ref[0]} does not exist: {_ref[1]}", "REQUEST")
+                    return
                 rid = store.add_mastery(
                     data.get("kp_id", ""), bool(data.get("correct", False)),
                     score=float(data.get("score", 0.0) or 0.0), stuck_sec=int(data.get("stuck_sec", 0) or 0),
@@ -867,6 +972,10 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/mastery_records/auto_capture":
                 if not data.get("reason") or not data.get("kp_id"):
                     self._error(400, "missing_fields", "reason and kp_id are required for an explainable capture", "REQUEST")
+                    return
+                _ref = _ref_error(data)
+                if _ref:
+                    self._error(400, "unknown_ref", f"{_ref[0]} does not exist: {_ref[1]}", "REQUEST")
                     return
                 rid = store.auto_capture_wrong(
                     data["kp_id"], reason=data["reason"], qid=data.get("qid", ""),
@@ -939,6 +1048,12 @@ class Handler(BaseHTTPRequestHandler):
         updates = {k: v for k, v in data.items() if k != "id"}
         if method == "PATCH" and "revoked" in updates:
             updates["revoked"] = 1 if updates["revoked"] else 0
+        if method != "DELETE":
+            # 第 22 轮：PUT/PATCH 改 kp_id/qid 时同样校验外键，避免 IntegrityError → 500
+            _ref = _ref_error(updates)
+            if _ref:
+                self._error(400, "unknown_ref", f"{_ref[0]} does not exist: {_ref[1]}", "REQUEST")
+                return
         table = {"knowledge_points": "knowledge_point", "questions": "question",
                  "mastery_records": "mastery_record"}[resource]
         if method == "DELETE":

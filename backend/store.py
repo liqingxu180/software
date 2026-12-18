@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import heapq
 import json
@@ -31,6 +32,14 @@ SCHEMA_PATH = os.path.join(HERE, "schema.sql")
 
 # T02：所有写操作共用的最小并发锁（线程安全；不跨进程，不引入鉴权）。
 WRITE_LOCK = threading.RLock()
+
+# 第 22 轮（资源/异常安全）：很多读写函数是 `conn = _connect() … conn.close()`，
+# 没有 try/finally —— 中间抛异常（典型是外键 IntegrityError）时，异常 traceback 会让
+# 栈帧保持存活，连接与未回滚的事务一直占着 sqlite 写锁，后续写请求 `database is locked`
+# （一次非法 /mastery_records 就能让后面所有写请求 500）。
+# 修法：_connect() 把连接记进线程局部栈，文件末尾用 _autoclose_conn 包装层在
+# 「本次调用结束（含异常）」统一 close；函数体不动（减少与队友的冲突）。
+_CONN_STACK = threading.local()
 
 # 当前 schema 里「后加的列」清单：旧库缺哪个就 ALTER 补哪个。
 # CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，所以必须显式补齐。
@@ -90,6 +99,9 @@ def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    stack = getattr(_CONN_STACK, "stack", None)
+    if stack is not None:
+        stack.append(conn)         # 由 _autoclose_conn 在调用结束时统一 close
     return conn
 
 
@@ -1228,3 +1240,47 @@ def record_assignment_review(aid: str, *, kp_id: str = "", qid: str = "", note: 
             return {"duplicate": False, "mastery_id": rid}
     finally:
         conn.close()
+
+# --------------------------------------------------------------------------- #
+# 第 22 轮（资源/异常安全）：给「没有 try/finally close」的连接使用者统一兜底
+# --------------------------------------------------------------------------- #
+def _autoclose_conn(fn):
+    """包装层：本次调用（含异常）结束前，关掉期间打开的所有 sqlite 连接。
+
+    连接由 _connect() 记到线程局部栈；嵌套调用（外层也走包装层）时用栈恢复。
+    显式 conn.close() 仍保留（重复 close 是 no-op）。
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        outer = getattr(_CONN_STACK, "stack", None)
+        _CONN_STACK.stack = []
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            opened = _CONN_STACK.stack
+            _CONN_STACK.stack = outer
+            for c in opened:
+                try:
+                    c.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    return wrapper
+
+
+# 这些函数原来在异常时会留下连接（AST 扫出 27 个）。只包这些，不动其它。
+_AUTOCLOSE_FUNCS = (
+    "init_db", "ingest_document", "search", "stats",
+    "list_knowledge_points", "get_knowledge_point", "add_knowledge_point",
+    "add_relation", "list_relations",
+    "list_questions", "get_question", "add_question",
+    "list_mastery_records", "get_mastery_record", "mastery_stats", "add_mastery",
+    "_update", "_delete",
+    "stored_chunks", "photo_candidates",
+    "add_review_log", "list_review_logs",
+    "add_intent", "get_intent", "list_intents", "revoke_intent", "consume_task_intents",
+)
+for _name in _AUTOCLOSE_FUNCS:
+    _fn = globals().get(_name)
+    if callable(_fn):
+        globals()[_name] = _autoclose_conn(_fn)
+del _name, _fn

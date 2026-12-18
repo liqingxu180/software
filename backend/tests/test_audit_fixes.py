@@ -534,6 +534,154 @@ class TestR6DocumentMeta(unittest.TestCase):
         self.assertEqual(d["kind"], "pdf")
 
 
+class TestRound26TypeGuards(unittest.TestCase):
+    """第 25/26 轮（HTTP 类型矩阵）：非法字段类型 → 400，不能 5xx。"""
+
+    def setUp(self):
+        store.init_db()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _QuietHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+
+    def _call(self, method, path, body=None):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            c.request(method, path, body=json.dumps(body if body is not None else {}).encode(),
+                      headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            raw = r.read()
+            try:
+                return r.status, json.loads(raw or b"{}")
+            except Exception:  # noqa: BLE001
+                return r.status, {}
+        finally:
+            c.close()
+
+    def test_ingest_bad_types_400(self):
+        for body in ({"doc_id": ["d"], "text": "x"}, {"text": 123},
+                     {"text": "x", "kp_id": {}}, {"text": "x", "mime": []}):
+            code, res = self._call("POST", "/ingest", body)
+            self.assertEqual(code, 400, f"{body} → {code} {res}")
+
+    def test_mastery_numeric_and_text_types(self):
+        code, _ = self._call("POST", "/mastery_records", {"score": "abc"})
+        self.assertEqual(code, 400)
+        code, _ = self._call("POST", "/mastery_records", {"note": []})
+        self.assertEqual(code, 400)
+        code, _ = self._call("POST", "/mastery_records", {"stuck_sec": "abc"})
+        self.assertEqual(code, 400)
+
+    def test_question_duplicate_is_409(self):
+        self._call("POST", "/knowledge_points",
+                   {"id": "kp_t26", "course": "课", "chapter": "章", "name": "点"})
+        code1, _ = self._call("POST", "/questions",
+                              {"id": "q_t26", "kp_id": "kp_t26", "stem": "题干"})
+        code2, res = self._call("POST", "/questions",
+                                {"id": "q_t26", "kp_id": "kp_t26", "stem": "题干"})
+        self.assertEqual(code1, 201)
+        self.assertEqual(code2, 409)
+        self.assertEqual(res.get("error"), "already_exists")
+
+    def test_kp_null_text_fields_normalized(self):
+        code, _ = self._call("POST", "/knowledge_points",
+                             {"id": "kp_t26b", "course": None, "chapter": None,
+                              "name": "点"})
+        self.assertEqual(code, 201)
+
+
+class TestRound22ConnSafety(unittest.TestCase):
+    """第 22 轮（新角度：资源/异常安全）：异常后连接必须被关掉，写锁不能泄漏。
+
+    以前 store 里 27 个函数没有 try/finally close；异常 traceback 留栈帧 → 连接/事务
+    不释放 → 之后所有写请求 `database is locked`（一次非法 /mastery_records 就够）。
+    """
+
+    def setUp(self):
+        store.init_db()
+
+    def test_exception_releases_write_lock(self):
+        import sqlite3
+        kept = None
+        try:
+            store.add_mastery("kp_missing_r22", False, note="x")
+        except Exception as e:  # noqa: BLE001
+            kept = e                      # 故意保留 traceback，让栈帧活着
+        self.assertIsNotNone(kept)
+        con = sqlite3.connect(os.environ["STUDYFLOW_DB"], timeout=1.0)
+        try:
+            con.execute("INSERT OR IGNORE INTO knowledge_point "
+                        "(id,course,chapter,name,importance) VALUES "
+                        "('kp_after_r22','课','章','点',0.5)")
+            con.commit()
+        finally:
+            con.close()
+
+
+class TestRound22HttpRefs(unittest.TestCase):
+    """第 22 轮：非法外键的写路由应是 400，不能 500，也不能把后续写请求锁死。"""
+
+    def setUp(self):
+        store.init_db()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _QuietHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+
+    def _call(self, method, path, body=None):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            c.request(method, path, body=json.dumps(body or {}).encode(),
+                      headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            raw = r.read()
+            try:
+                return r.status, json.loads(raw or b"{}")
+            except Exception:  # noqa: BLE001
+                return r.status, {}
+        finally:
+            c.close()
+
+    def test_invalid_refs_are_400_not_500(self):
+        cases = [
+            ("POST", "/questions", {"id": "q_r22", "stem": "题干", "kp_id": "kp_nope"}),
+            ("POST", "/mastery_records", {"kp_id": "kp_nope"}),
+            ("POST", "/mastery_records/auto_capture", {"kp_id": "kp_nope", "reason": "r"}),
+            ("POST", "/mastery_records", {"qid": "q_nope"}),
+        ]
+        for method, path, body in cases:
+            code, res = self._call(method, path, body)
+            self.assertEqual(code, 400, f"{method} {path} → {code} {res}")
+            self.assertEqual(res.get("error"), "unknown_ref")
+
+    def test_writes_still_work_after_bad_request(self):
+        code, _ = self._call("POST", "/mastery_records", {"kp_id": "kp_nope"})
+        self.assertEqual(code, 400)
+        code, res = self._call("POST", "/knowledge_points",
+                               {"id": "kp_after_r22_http", "course": "课",
+                                "chapter": "章", "name": "点"})
+        self.assertEqual(code, 201, f"被前一个 400 连带锁死: {res}")
+
+    def test_patch_invalid_ref_is_400(self):
+        store.add_knowledge_point("kp_r22_ok", "课", "章", "点")
+        rid = store.add_mastery("kp_r22_ok", False, note="x")
+        code, res = self._call("PATCH", f"/mastery_records/{rid}", {"kp_id": "kp_nope"})
+        self.assertEqual(code, 400)
+        self.assertEqual(res.get("error"), "unknown_ref")
+
+
 class TestR8IgnoredFields(unittest.TestCase):
     """R8：无效 qid/kp_id 被置空时，响应要显式列出 ignored。"""
 
