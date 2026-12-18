@@ -189,5 +189,7 @@ CREATE TABLE IF NOT EXISTS assignment_session (
   mode        TEXT DEFAULT 'A',
   attempts    INTEGER DEFAULT 0,
   payload     TEXT DEFAULT '{}',
+  reviewed    INTEGER DEFAULT 0,        -- 复盘闭环是否已落库（并发幂等的关键）
+  mastery_id  TEXT DEFAULT '',          -- 对应的 mastery_record.id
   created_at  TEXT DEFAULT ''
 );

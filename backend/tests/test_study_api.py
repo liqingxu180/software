@@ -398,5 +398,38 @@ class TestResponseEnvelope(unittest.TestCase):
         self.assertIs(r["degraded"], False)
 
 
+class TestConcurrency(unittest.TestCase):
+    """第 16 轮：并发下幂等守卫不能被击穿（串行的「先查后写」会被击穿）。"""
+
+    def setUp(self):
+        store.init_db()
+
+    def test_concurrent_review_writes_once(self):
+        import threading
+        store.add_knowledge_point("kp_conc", "并发课", "第1章", "并发点")
+        code, st = study_api.assignment_start(
+            {"question": "并发题", "mode": "D", "attempts": 3})
+        aid = st["aid"]
+        before = len(store.list_mastery_records(include_revoked=True))
+        errs = []
+
+        def worker():
+            try:
+                study_api.assignment_review(
+                    {"aid": aid, "why_wrong": "错", "key_point": "考点",
+                     "similar": "同类题", "kp_id": "kp_conc"})
+            except Exception as e:  # noqa: BLE001
+                errs.append(e)
+
+        ths = [threading.Thread(target=worker) for _ in range(8)]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join()
+        after = len(store.list_mastery_records(include_revoked=True))
+        self.assertEqual(errs, [])
+        self.assertEqual(after - before, 1, "8 个并发复盘只应写 1 条错题本")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

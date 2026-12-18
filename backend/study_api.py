@@ -231,33 +231,26 @@ def assignment_review(data: dict):
                      "hint": "必须走完复盘闭环（缺一不可）才会写入错题本", "degraded": False}
     ses = store.get_assignment_session(aid) if aid else None
     pl = _payload(ses or {})
-    # 幂等：同一个 aid 已复盘过，就别再写一条错题本（重放会重复扣分）
-    if pl.get("reviewed_at") and pl.get("mastery_id"):
-        review["record"] = "错题本记录"
-        return 200, {"aid": aid, "complete": True, "masteryId": pl["mastery_id"],
-                     "review": review, "steps": st["steps"], "idempotent": True,
-                     "degraded": False}
-    pl["review"] = review
-    pl["reviewed_at"] = _now()
-    review["record"] = "错题本记录"
     # kp_id 必须真实存在：mastery_record.kp_id 有外键，传一个不存在的 kp 会
     # IntegrityError（而且 store.add_mastery 抛错时连接没关，会把库锁住）。
     kp_id = str(data.get("kp_id") or "")
     if kp_id and not store.get_knowledge_point(kp_id):
         kp_id = ""
-    rid = store.add_mastery(
-        kp_id, False,
-        qid=data.get("qid") or "",
+    pl["review"] = review
+    pl["reviewed_at"] = _now()
+    review["record"] = "错题本记录"
+    # 原子「占位 + 写错题本」：串行的先查后写在并发下会被击穿（第 16 轮实测 8 并发→8 条）。
+    res = store.record_assignment_review(
+        aid, kp_id=kp_id, qid=str(data.get("qid") or ""),
         note=(review["key_point"] + " | " + review["similar"]).strip(" |"),
         wrong_answer=str(data.get("wrong_answer") or ""),
         error_type=str(data.get("error_type") or "复盘未掌握"),
-        first_cause=review["why_wrong"], mastery_status="未掌握",
-        reason="D 模式强制复盘闭环")
-    pl["mastery_id"] = rid
-    if ses:
-        store.save_assignment_session(aid, payload=pl)
-    return 200, {"aid": aid, "complete": True, "masteryId": rid,
-                 "review": review, "steps": st["steps"], "degraded": False}
+        first_cause=review["why_wrong"], payload=pl)
+    out = {"aid": aid, "complete": True, "masteryId": res["mastery_id"],
+           "review": review, "steps": st["steps"], "degraded": False}
+    if res.get("duplicate"):
+        out["idempotent"] = True
+    return 200, out
 
 
 # --------------------------------------------------------------------------- #

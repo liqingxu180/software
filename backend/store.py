@@ -46,6 +46,10 @@ _ADDED_COLUMNS = {
         "difficulty": "TEXT DEFAULT ''", "importance": "REAL DEFAULT 0.5",
         "source": "TEXT DEFAULT ''", "version": "TEXT DEFAULT 'v1'",
     },
+    "assignment_session": {
+        "reviewed": "INTEGER DEFAULT 0",
+        "mastery_id": "TEXT DEFAULT ''",
+    },
     "question": {
         "kp_id": "TEXT", "qtype": "TEXT DEFAULT ''", "difficulty": "TEXT DEFAULT ''",
         "source": "TEXT DEFAULT ''", "version": "TEXT DEFAULT 'v1'",
@@ -1142,5 +1146,56 @@ def save_assignment_session(aid: str, **patch) -> bool:
                                list(cols.values()) + [aid])
             conn.commit()
             return cur.rowcount > 0
+    finally:
+        conn.close()
+
+def record_assignment_review(aid: str, *, kp_id: str = "", qid: str = "", note: str = "",
+                             wrong_answer: str = "", error_type: str = "复盘未掌握",
+                             first_cause: str = "", payload=None) -> dict:
+    """原子占位 + 写错题本：同一 aid 并发/重放都只写一条。
+
+    第 16 轮实测：串行版的「查一下有没有 → 再写」在 8 个并发请求下被击穿
+    （写了 8 条错题本）。所以把「查 + 占位 + 写错题本」放进同一个 WRITE_LOCK
+    和同一个连接里，靠 `reviewed` 列做原子占位。
+
+    返回 {"duplicate": bool, "mastery_id": str}
+    """
+    rid = uuid.uuid4().hex[:12]
+    conn = _connect()
+    try:
+        with WRITE_LOCK:
+            row = None
+            if aid:
+                row = conn.execute(
+                    "SELECT reviewed, mastery_id, payload FROM assignment_session WHERE id=?",
+                    (aid,)).fetchone()
+            # 老数据兼容：列还是 0 但 payload 里已经记过 mastery_id → 视作已复盘
+            if row is not None and not int(row["reviewed"] or 0):
+                try:
+                    old = json.loads(row["payload"] or "{}")
+                except Exception:  # noqa: BLE001
+                    old = {}
+                if old.get("mastery_id"):
+                    conn.execute(
+                        "UPDATE assignment_session SET reviewed=1, mastery_id=? WHERE id=?",
+                        (old["mastery_id"], aid))
+                    conn.commit()
+                    return {"duplicate": True, "mastery_id": old["mastery_id"]}
+            if row is not None and int(row["reviewed"] or 0):
+                return {"duplicate": True, "mastery_id": row["mastery_id"] or ""}
+            conn.execute(
+                """INSERT INTO mastery_record
+                   (id,kp_id,qid,correct,score,stuck_sec,note,wrong_answer,error_type,difficulty,
+                    first_cause,review_count,mastery_status,reason,revoked)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (rid, kp_id or None, qid or None, 0, 0.0, 0, note or "", wrong_answer or "",
+                 error_type or "", "", first_cause or "", 0, "未掌握",
+                 "D 模式强制复盘闭环", 0))
+            if row is not None:
+                conn.execute(
+                    "UPDATE assignment_session SET reviewed=1, mastery_id=?, payload=? WHERE id=?",
+                    (rid, json.dumps(payload or {}, ensure_ascii=False), aid))
+            conn.commit()
+            return {"duplicate": False, "mastery_id": rid}
     finally:
         conn.close()
