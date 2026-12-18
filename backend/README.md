@@ -57,7 +57,7 @@ python -m unittest discover -s backend/tests
 | GET | `/stats` | 各类计数 |
 | GET | `/search?q=虚静&k=3&corpus=…&min_score=0.15` | **检索**（min_score 非法→0.15，夹 [0,1]） |
 | POST | `/search` | body: `{"query","corpus","k","min_score"}` |
-| POST | `/ingest` | body: `{"doc_id","text","course","chapter","kp_name","kp_id","difficulty","source","version"}`；meta 白名单只收这些键 |
+| POST | `/ingest` | body: `{"doc_id","text","course","chapter","kp_name","kp_id","difficulty","source","version"}`；可选源文件元数据 `filename` / `path` / `mime` / `kind`（R6 起）会写进 `document` 表；元数据白名单以 `server.py` 当前 meta 白名单为准 |
 | GET / POST | `/structure` | MockLLM.structure 对端；body `{segments, note}` 或 `{segments, noteTemplate}`；src 由后端从本地块拼；失败 `degraded:true, reason:"PARSE"` |
 | POST | `/ocr` | **真识别**（`qwen3.8-flash`）：传 `image`（base64 或 data:URL）→ `{text, confidence, source, engine, latencyMs}`；`mode=local` 走端侧（Windows.Media.Ocr，稳态约 0.12 s；端侧失败/不可用返回 `degraded:true` + `LOCAL_OCR_FAILED` / `LOCAL_UNAVAILABLE`，**不静默上云**；要回落须显式 `allow_cloud_fallback:true`）；**没有图**时：有 `text`/`fallback_text` 就原样返回且 `degraded:false`，两者都没有才 `degraded:true` + `NO_OCR_BACKEND`（**不伪造识别**）。也接受 `image_ref`/`fallback_conf` 等 snake_case（Android 形态） |
 | POST | `/asr` | **语音 → 文字**（非流式 `qwen3.8-omni-flash`；模型实测 **90.7%**，`/asr` 端到端 88.8%）：传 `audio`（base64/data:URL）→ `{text, confidence, engine}`；不传音频 → `engine=asr-postponed, degraded:true`（与前端的「语音后置」语义一致） |
