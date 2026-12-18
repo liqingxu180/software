@@ -123,7 +123,7 @@ def handle_ocr(data: dict):
         if got and got.get("text"):
             return 200, {"text": got["text"], "confidence": _conf(got.get("confidence")),
                          "source": src, "engine": got.get("engine", "on-device"),
-                         "latencyMs": int(got.get("latencyMs") or 0)}
+                         "latencyMs": int(got.get("latencyMs") or 0), "degraded": False}
         # 端侧不可用/失败 → 落到云端
 
     if img:
@@ -131,7 +131,7 @@ def handle_ocr(data: dict):
         if got and got.get("text"):
             return 200, {"text": got["text"], "confidence": _conf(got.get("confidence")),
                          "source": src, "engine": got.get("engine", "qwen"),
-                         "latencyMs": int(got.get("latencyMs") or 0)}
+                         "latencyMs": int(got.get("latencyMs") or 0), "degraded": False}
 
     return 200, {"text": text, "confidence": conf, "source": src,
                  "engine": "cloud-ocr-stub", "latencyMs": 0,
@@ -155,7 +155,7 @@ def handle_asr(data: dict):
         if got and got.get("text"):
             return 200, {"text": got["text"], "confidence": _conf(got.get("confidence")),
                          "source": src, "engine": got.get("engine", "qwen"),
-                         "latencyMs": int(got.get("latencyMs") or 0)}
+                         "latencyMs": int(got.get("latencyMs") or 0), "degraded": False}
     return 200, {"text": text, "confidence": conf, "source": src,
                  "engine": "asr-postponed", "latencyMs": 0,
                  "degraded": True, "reason": "ASR_POSTPONED"}

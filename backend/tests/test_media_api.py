@@ -167,5 +167,44 @@ class TestDataUrlMalformed(unittest.TestCase):
         self.assertEqual(code, 200)
 
 
+class TestDegradedKeyConsistency(unittest.TestCase):
+    """第 4 轮评估：三个接口的**成功路径**都要显式带 degraded=False。
+
+    原先 /ocr、/asr 的成功返回没有 degraded 键，而 /formula 有 ——
+    调用方得靠「没有这个键」推断成功。统一成显式字段。
+    """
+
+    def test_success_paths_include_degraded_false(self):
+        from unittest import mock
+
+        class Fake:
+            def ocr_image(self, *a, **k):
+                return {"text": "x", "confidence": 0.9, "engine": "qwen:fake", "latencyMs": 1}
+
+            def asr_audio(self, *a, **k):
+                return {"text": "x", "confidence": 0.9, "engine": "qwen:fake", "latencyMs": 1}
+
+            def formula_latex(self, *a, **k):
+                return {"latex": "x", "items": ["x"], "count": 1,
+                        "engine": "qwen:fake", "latencyMs": 1}
+
+        with mock.patch.object(media_api.llm, "default_client", lambda: Fake()):
+            for fn, payload in ((media_api.handle_ocr, {"image": "QUJD"}),
+                                (media_api.handle_asr, {"audio": "QUJD"}),
+                                (media_api.handle_formula, {"image": "QUJD"})):
+                code, body = fn(payload)
+                self.assertEqual(code, 200)
+                self.assertIn("degraded", body, f"{fn.__name__} 成功路径缺 degraded 键")
+                self.assertFalse(body["degraded"])
+
+    def test_degraded_true_always_has_reason(self):
+        for fn, payload in ((media_api.handle_ocr, {}),
+                            (media_api.handle_asr, {}),
+                            (media_api.handle_formula, {})):
+            code, body = fn(payload)
+            if body.get("degraded"):
+                self.assertTrue(body.get("reason"), f"{fn.__name__} degraded 但无 reason")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
