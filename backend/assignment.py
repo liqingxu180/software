@@ -21,6 +21,8 @@
 """
 from __future__ import annotations
 
+from text_guard import detect_answer_leak as _leak
+
 MODES = {
     "A": {"name": "独立模式", "gives": "只做题意澄清", "withholds": "不给思路"},
     "B": {"name": "框架模式", "gives": "解题框架、知识点提示", "withholds": "不写关键步骤"},
@@ -40,6 +42,8 @@ REVIEW_STEPS = (
     ("similar", "同类题"),
     ("record", "错题本记录"),
 )
+#: 前 3 步由学生填；第 4 步「错题本记录」由后端自动落库
+REQUIRED_KEYS = ("why_wrong", "key_point", "similar")
 
 
 def normalize_mode(mode: str) -> str:
@@ -90,10 +94,6 @@ def guidance(mode: str, question: str = "") -> dict:
             "withholds": spec["withholds"], "question": question or ""}
 
 
-#: 前 3 步由学生填；第 4 步「错题本记录」由后端自动落库
-REQUIRED_KEYS = ("why_wrong", "key_point", "similar")
-
-
 def review_status(payload: dict) -> dict:
     """复盘闭环四步是否填完（缺一不可）。
 
@@ -108,22 +108,8 @@ def review_status(payload: dict) -> dict:
             "required": [label for key, label in REVIEW_STEPS if key in REQUIRED_KEYS]}
 
 
-def _norm(s) -> str:
-    return "".join(str(s or "").lower().split())
-
-
 def detect_answer_leak(mode: str, text: str, answer_key: str) -> bool:
     """A/B/C 模式不得直接给出最终答案；D 模式允许（它就是答案复盘）。"""
     if normalize_mode(mode) == "D":
         return False
-    a = _norm(answer_key)
-    if not a:
-        return False
-    t = _norm(text)
-    if not t:
-        return False
-    if a in t:
-        return True
-    if len(a) >= 12 and a[: len(a) // 2] in t:
-        return True
-    return False
+    return _leak(text, answer_key)

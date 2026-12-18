@@ -18,6 +18,16 @@
 """
 from __future__ import annotations
 
+from text_guard import detect_answer_leak  # noqa: F401  (re-export：测试按 socratic.detect_answer_leak 调)
+
+__all__ = [
+    "STEPS", "MIN_DIAGNOSE_QUESTIONS", "MAX_DIAGNOSE_QUESTIONS", "MAX_PROBES",
+    "WEAK_RATIO", "SCAFFOLD_STEPS", "THRESHOLD_KEYS", "THRESHOLD_LABELS",
+    "diagnose_questions", "evaluate_diagnosis", "probe_prompt",
+    "should_stop_probing", "check_threshold", "scaffold_for",
+    "build_hole_card", "detect_answer_leak",   # re-export（text_guard）
+]
+
 STEPS = ("diagnose", "probe", "threshold", "card")
 
 MIN_DIAGNOSE_QUESTIONS = 3
@@ -42,12 +52,17 @@ _PROBE_TEMPLATES = (
 SCAFFOLD_STEPS = ("先看一个例子", "再看半成品步骤", "最后自己补关键一步")
 
 
+def _kp(kp_name) -> str:
+    """空名兜底（诊断题与追问模板共用，避免两处常量漂移）。"""
+    return (kp_name or "这个知识点").strip() or "这个知识点"
+
+
 # --------------------------------------------------------------------------- #
 # 第 1 步：诊断
 # --------------------------------------------------------------------------- #
 def diagnose_questions(kp_name: str, n: int = 4) -> list[str]:
     """生成 3–5 个诊断问题（越界会被夹住，不报错）。"""
-    kp = (kp_name or "这个知识点").strip() or "这个知识点"
+    kp = _kp(kp_name)
     try:
         n = int(n)
     except (TypeError, ValueError):
@@ -84,7 +99,7 @@ def evaluate_diagnosis(answers) -> dict:
 # 第 2 步：追问（最多 2 次，可跳过）
 # --------------------------------------------------------------------------- #
 def probe_prompt(kp_name: str, attempt: int = 1) -> str:
-    kp = (kp_name or "这个知识点").strip() or "这个知识点"
+    kp = _kp(kp_name)
     i = max(1, min(len(_PROBE_TEMPLATES), int(attempt or 1))) - 1
     return _PROBE_TEMPLATES[i].format(kp=kp)
 
@@ -115,33 +130,6 @@ def check_threshold(explain=False, variation=False, pitfall=False) -> dict:
         "missing": missing,
         "missing_labels": [THRESHOLD_LABELS[k] for k in missing],
     }
-
-
-# --------------------------------------------------------------------------- #
-# 护栏：答案泄露检测
-# --------------------------------------------------------------------------- #
-def _norm(s) -> str:
-    return "".join(str(s or "").lower().split())
-
-
-def detect_answer_leak(text: str, answer_key: str) -> bool:
-    """追问/提示文案里是否直接给出了最终答案（规格：不得直接给答案）。
-
-    宽松判定：把空白去掉后**包含**答案串即算泄露。
-    这是保守策略——宁可误报（多问一次），不可漏报（直接给答案）。
-    """
-    a = _norm(answer_key)
-    if not a:
-        return False
-    t = _norm(text)
-    if not t:
-        return False
-    if a in t:
-        return True
-    # 长答案允许「前半段被原样贴出」也算泄露
-    if len(a) >= 12 and a[: len(a) // 2] in t:
-        return True
-    return False
 
 
 # --------------------------------------------------------------------------- #

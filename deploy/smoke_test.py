@@ -21,10 +21,8 @@ OK = "\u2713"
 NG = "\u2717"
 
 
-def post(base: str, path: str, body: dict, timeout: int = 60):
-    req = urllib.request.Request(
-        base + path, data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"}, method="POST")
+def _request(req: urllib.request.Request, timeout: int):
+    """统一请求 + 统一错误形状（get/post 共用，避免两份 try/except 漂移）。"""
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read())
@@ -34,44 +32,31 @@ def post(base: str, path: str, body: dict, timeout: int = 60):
         return -1, {"_err": f"{type(e).__name__}: {e}"}
 
 
+def post(base: str, path: str, body: dict, timeout: int = 60):
+    req = urllib.request.Request(
+        base + path, data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    return _request(req, timeout)
+
+
 def get(base: str, path: str, timeout: int = 30):
-    try:
-        with urllib.request.urlopen(base + path, timeout=timeout) as r:
-            return r.status, json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        return e.code, {"_err": e.read().decode("utf-8", "replace")[:200]}
-    except Exception as e:  # noqa: BLE001
-        return -1, {"_err": f"{type(e).__name__}: {e}"}
+    return _request(urllib.request.Request(base + path), timeout)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--base", default="http://127.0.0.1:8000")
-    ap.add_argument("--deep", action="store_true", help="真的发图/音频（会产生云端费用）")
-    args = ap.parse_args()
-    base = args.base.rstrip("/")
-
-    results = []
-
-    def check(name, cond, detail=""):
-        results.append((name, bool(cond), detail))
-        print(f"  {OK if cond else NG} {name:<34} {detail}")
-
-    print(f"  smoke test -> {base}")
-    print("=" * 78)
-
-    # 1. 健康检查
+def _check_health(base: str, check) -> bool:
     try:
         with urllib.request.urlopen(base + "/health", timeout=10) as r:
             st, body = r.status, json.loads(r.read())
     except Exception as e:  # noqa: BLE001
         print(f"  {NG} /health 不可达：{e}")
         print("     请确认服务已启动、端口和地址正确")
-        return 1
+        return False
     check("/health 200 且 ok=true", st == 200 and body.get("ok") is True,
           f"stats={body.get('stats')}")
+    return True
 
-    # 2. stats / search
+
+def _check_core(base: str, check) -> None:
     s, b = get(base, "/stats")
     check("/stats 200", s == 200 and isinstance(b, dict), f"keys={list(b)[:5]}")
 
@@ -85,7 +70,13 @@ def main():
         n = -1
     check("/search 200 且有候选列表", s == 200 and n > 0, f"返回 {n} 条")
 
-    # 3. 三个多模态接口：无媒体输入时必须**降级**，不能 500
+    s, b = post(base, "/structure", {"segments": []})
+    check("/structure 200 且有 sections",
+          s == 200 and isinstance(b.get("sections"), list), f"engine={b.get('engine')}")
+
+
+def _check_media(base: str, check) -> None:
+    """无媒体输入时必须**降级**，不能 500（并按引擎名区分是哪种降级）。"""
     s, b = post(base, "/ocr", {"text": "smoke"})
     ok = s == 200 and b.get("engine") in ("cloud-ocr-stub",) and b.get("text") == "smoke"
     check("/ocr 无图 → 降级(200, stub)", ok, f"engine={b.get('engine')}")
@@ -98,11 +89,19 @@ def main():
     ok = s == 200 and b.get("engine") == "formula-no-image" and b.get("count") == 0
     check("/formula 无图 → 降级(200, no-image)", ok, f"engine={b.get('engine')}")
 
-    s, b = post(base, "/structure", {"segments": []})
-    check("/structure 200 且有 sections",
-          s == 200 and isinstance(b.get("sections"), list), f"engine={b.get('engine')}")
+    # 超大输入守卫（不真的发 12MB，发个 13MB 的 —— 服务端应直接拒而不解码）
+    big = "A" * (13 * 1024 * 1024)
+    s, b = post(base, "/ocr", {"image": big})
+    ok = s == 200 and b.get("reason") == "IMAGE_TOO_LARGE"
+    check("/ocr 超大输入 → 守卫(IMAGE_TOO_LARGE)", ok, f"reason={b.get('reason')}")
 
-    # 3b. 新接口：苏格拉底四步 / 四级作业模式 / 漏洞卡 / 出题排序
+    # 未授权路径不应 500
+    s, b = post(base, "/ocr", {})
+    check("/ocr 空 body 不 5xx", s < 500, f"HTTP {s}")
+
+
+def _check_study(base: str, check) -> None:
+    """苏格拉底四步 / 四级作业模式 / 漏洞卡 / 出题排序。"""
     s, b = post(base, "/socratic/start",
                 {"course": "冒烟课", "kp_name": "冒烟点", "n": 3})
     ok = s == 200 and b.get("step") == "diagnose" and len(b.get("questions") or []) == 3
@@ -120,15 +119,27 @@ def main():
     ok = s == 200 and isinstance(b, dict)
     check("/review/ranking 200 不 5xx", ok, f"HTTP {s}")
 
-    # 4. 超大输入守卫（不真的发 12MB，发个 20MB 的 —— 服务端应直接拒而不解码）
-    big = "A" * (13 * 1024 * 1024)
-    s, b = post(base, "/ocr", {"image": big})
-    ok = s == 200 and b.get("reason") == "IMAGE_TOO_LARGE"
-    check("/ocr 超大输入 → 守卫(IMAGE_TOO_LARGE)", ok, f"reason={b.get('reason')}")
 
-    # 5. 未授权路径不应 500
-    s, b = post(base, "/ocr", {})
-    check("/ocr 空 body 不 5xx", s < 500, f"HTTP {s}")
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", default="http://127.0.0.1:8000")
+    ap.add_argument("--deep", action="store_true", help="真的发图/音频（会产生云端费用）")
+    args = ap.parse_args()
+    base = args.base.rstrip("/")
+
+    results = []
+
+    def check(name, cond, detail=""):
+        results.append((name, bool(cond), detail))
+        print(f"  {OK if cond else NG} {name:<34} {detail}")
+
+    print(f"  smoke test -> {base}")
+    print("=" * 78)
+    if not _check_health(base, check):
+        return 1
+    _check_core(base, check)
+    _check_media(base, check)
+    _check_study(base, check)
 
     if args.deep:
         print("  [--deep] 需要 --image/--audio，冒烟脚本不内置样本")
@@ -136,7 +147,8 @@ def main():
 
     print("=" * 78)
     bad = [r for r in results if not r[1]]
-    print(f"  {len(results) - len(bad)}/{len(results)} 通过" + ("  ✅" if not bad else f"  ❌ 失败 {len(bad)} 项"))
+    print(f"  {len(results) - len(bad)}/{len(results)} 通过"
+          + ("  ✅" if not bad else f"  ❌ 失败 {len(bad)} 项"))
     for name, _, detail in bad:
         print(f"     - {name}: {detail}")
     return 0 if not bad else 1

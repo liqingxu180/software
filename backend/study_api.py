@@ -1,6 +1,6 @@
 """苏格拉底四步 / 四级作业模式 A–D —— HTTP 层（产品规格 §2 · §3）
 
-与 `media_api.py` 同样的集成方式：server.py 只加**一目派发行**，
+与 `media_api.py` 同样的集成方式：server.py 只加 2 行派发，
 全部逻辑在这里（独占文件，零冲突）。
 
 接口：
@@ -21,6 +21,7 @@
 契约（与 media_api 一致）：
   · 参数缺失 → 400 + {error, degraded:true, reason}
   · 任何异常 → 200 + degraded:true + reason（由 server 的 _safe 兜住，这里也尽量不抛）
+  · 成功路径也显式带 degraded:false
 """
 from __future__ import annotations
 
@@ -84,76 +85,68 @@ def socratic_start(data: dict):
     }
 
 
-def socratic_answer(data: dict):
-    sid = str(data.get("sid") or "").strip()
-    if not sid:
-        return _err(400, "missing_sid", "sid is required")
-    ses = store.get_socratic(sid)
-    if not ses:
-        return _err(404, "session_not_found", f"no session {sid}")
-    pl = _payload(ses)
-    step = ses.get("step") or "diagnose"
-    action = str(data.get("action") or "answer").lower()
+def _goto_threshold(sid: str, ses: dict, pl: dict, probe_count: int | None = None):
+    """统一「存库 → 进入 threshold 步」。"""
+    patch = {"step": "threshold", "payload": pl}
+    if probe_count is not None:
+        patch["probe_count"] = probe_count
+    store.save_socratic(sid, **patch)  # type: ignore[arg-type]
+    return _threshold_payload(ses, sid)
 
-    # ---- 第 1 步：诊断 ----
-    if step == "diagnose":
-        if action == "skip":
-            store.save_socratic(sid, step="threshold", payload=pl)
-            return _threshold_payload(ses, sid)
-        ans = pl.setdefault("answers", [])
-        ans.append(bool(data.get("correct")))
-        pl.setdefault("history", []).append({"step": "diagnose", "correct": bool(data.get("correct"))})
-        qs = pl.get("questions") or []
-        if len(ans) < len(qs):
-            store.save_socratic(sid, payload=pl)
-            return 200, {"sid": sid, "step": "diagnose",
-                         "asked": len(ans), "question": qs[len(ans)],
-                         "questionCount": len(qs), "degraded": False}
-        ev = socratic.evaluate_diagnosis(ans)
-        pl["diagnosis"] = ev
-        sc = socratic.scaffold_for(ev["weak"], ev["ratio"])
-        pl["scaffold"] = sc
-        if ev["weak"]:
-            store.save_socratic(sid, step="scaffold", payload=pl)
-            return 200, {"sid": sid, "step": "scaffold", "diagnosis": ev,
-                         "scaffold": sc, "degraded": False}
-        store.save_socratic(sid, step="probe", probe_count=0, payload=pl)
-        return 200, {"sid": sid, "step": "probe", "diagnosis": ev,
-                     "probe": socratic.probe_prompt(ses.get("kp_name"), 1),
-                     "probeCount": 0, "maxProbes": socratic.MAX_PROBES, "degraded": False}
 
-    # ---- 脚手架降级（走完 → 阈值）----
-    if step == "scaffold":
-        store.save_socratic(sid, step="threshold", payload=pl)
-        return _threshold_payload(ses, sid)
+def _probe_response(sid: str, ses: dict, pc: int, diagnosis: dict | None = None):
+    """追问阶段的统一响应（第 1 条 / 第 2 条 / 要提示 都用它）。"""
+    out = {"sid": sid, "step": "probe",
+           "probe": socratic.probe_prompt(ses.get("kp_name"), pc + 1),
+           "probeCount": pc, "maxProbes": socratic.MAX_PROBES, "degraded": False}
+    if diagnosis is not None:
+        out["diagnosis"] = diagnosis
+    return 200, out
 
-    # ---- 第 2 步：追问（≤2 次，可跳过/要提示）----
-    if step == "probe":
-        if action == "skip":
-            store.save_socratic(sid, step="threshold", payload=pl)
-            return _threshold_payload(ses, sid)
-        pc = int(ses.get("probe_count") or 0)
-        if action == "hint":
-            return 200, {"sid": sid, "step": "probe",
-                         "probe": socratic.probe_prompt(ses.get("kp_name"), pc + 1),
-                         "probeCount": pc, "maxProbes": socratic.MAX_PROBES, "degraded": False}
-        pc += 1
-        pl.setdefault("probes", []).append(bool(data.get("correct")))
-        pl.setdefault("history", []).append({"step": "probe", "correct": bool(data.get("correct"))})
-        if socratic.should_stop_probing(pc):
-            store.save_socratic(sid, step="threshold", probe_count=pc, payload=pl)
-            return _threshold_payload(ses, sid)
-        store.save_socratic(sid, probe_count=pc, payload=pl)
-        return 200, {"sid": sid, "step": "probe",
-                     "probe": socratic.probe_prompt(ses.get("kp_name"), pc + 1),
-                     "probeCount": pc, "maxProbes": socratic.MAX_PROBES, "degraded": False}
 
-    # ---- 第 3/4 步：掌握阈值 → 漏洞卡 ----
-    # 幂等守卫：已经到 card 后**不能再次造卡**（重放请求会重复生成漏洞卡）。
-    if step == "card":
-        return 200, {"sid": sid, "step": "card", "passed": True,
-                     "card": pl.get("card") or {}, "holeCardId": pl.get("card_id") or "",
-                     "idempotent": True, "degraded": False}
+def _step_diagnose(sid: str, ses: dict, pl: dict, action: str, data: dict):
+    """第 1 步：诊断。答完 3–5 题 → 薄弱则脚手架，否则进入追问。"""
+    if action == "skip":
+        return _goto_threshold(sid, ses, pl)
+    ans = pl.setdefault("answers", [])
+    ans.append(bool(data.get("correct")))
+    pl.setdefault("history", []).append({"step": "diagnose", "correct": bool(data.get("correct"))})
+    qs = pl.get("questions") or []
+    if len(ans) < len(qs):
+        store.save_socratic(sid, payload=pl)
+        return 200, {"sid": sid, "step": "diagnose",
+                     "asked": len(ans), "question": qs[len(ans)],
+                     "questionCount": len(qs), "degraded": False}
+    ev = socratic.evaluate_diagnosis(ans)
+    pl["diagnosis"] = ev
+    sc = socratic.scaffold_for(ev["weak"], ev["ratio"])
+    pl["scaffold"] = sc
+    if ev["weak"]:
+        store.save_socratic(sid, step="scaffold", payload=pl)
+        return 200, {"sid": sid, "step": "scaffold", "diagnosis": ev,
+                     "scaffold": sc, "degraded": False}
+    store.save_socratic(sid, step="probe", probe_count=0, payload=pl)
+    return _probe_response(sid, ses, 0, ev)
+
+
+def _step_probe(sid: str, ses: dict, pl: dict, action: str, data: dict):
+    """第 2 步：追问（≤2 次，可跳过 / 要提示）。"""
+    if action == "skip":
+        return _goto_threshold(sid, ses, pl)
+    pc = int(ses.get("probe_count") or 0)
+    if action == "hint":
+        return _probe_response(sid, ses, pc)
+    pc += 1
+    pl.setdefault("probes", []).append(bool(data.get("correct")))
+    pl.setdefault("history", []).append({"step": "probe", "correct": bool(data.get("correct"))})
+    if socratic.should_stop_probing(pc):
+        return _goto_threshold(sid, ses, pl, probe_count=pc)
+    store.save_socratic(sid, probe_count=pc, payload=pl)
+    return _probe_response(sid, ses, pc)
+
+
+def _step_threshold(sid: str, ses: dict, pl: dict, data: dict):
+    """第 3/4 步：掌握阈值（三条全要）→ 自动生成漏洞卡。"""
     th = socratic.check_threshold(data.get("explain"), data.get("variation"), data.get("pitfall"))
     pl["threshold"] = th
     if not th["passed"]:
@@ -187,6 +180,35 @@ def socratic_answer(data: dict):
     store.save_socratic(sid, step="card", payload=pl)
     return 200, {"sid": sid, "step": "card", "passed": True, "card": card,
                  "holeCardId": hid, "degraded": False}
+
+
+def _step_card(_sid: str, pl: dict):
+    """幂等短路：已到 card 后重放不再造卡（第 12 轮实测重放 3 次会多出 3 张）。"""
+    return 200, {"sid": _sid, "step": "card", "passed": True,
+                 "card": pl.get("card") or {}, "holeCardId": pl.get("card_id") or "",
+                 "idempotent": True, "degraded": False}
+
+
+def socratic_answer(data: dict):
+    sid = str(data.get("sid") or "").strip()
+    if not sid:
+        return _err(400, "missing_sid", "sid is required")
+    ses = store.get_socratic(sid)
+    if not ses:
+        return _err(404, "session_not_found", f"no session {sid}")
+    pl = _payload(ses)
+    step = ses.get("step") or "diagnose"
+    action = str(data.get("action") or "answer").lower()
+
+    if step == "diagnose":
+        return _step_diagnose(sid, ses, pl, action, data)
+    if step == "scaffold":
+        return _goto_threshold(sid, ses, pl)
+    if step == "probe":
+        return _step_probe(sid, ses, pl, action, data)
+    if step == "card":
+        return _step_card(sid, pl)
+    return _step_threshold(sid, ses, pl, data)
 
 
 # --------------------------------------------------------------------------- #
