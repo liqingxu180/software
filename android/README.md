@@ -40,7 +40,7 @@ export GRADLE_USER_HOME='C:/Android/.gradle'
 - 首次构建需下载依赖（几分钟），之后增量秒级。
 - 换机器：`local.properties` 写 `sdk.dir=你的SDK路径`（已 gitignore），或设置 `ANDROID_HOME`；命令行构建需 JDK 17+，本机验证使用 JDK 21。
 - 模拟器 AVD：本机已设 `ANDROID_AVD_HOME=C:\Android\.android`（Windows 用户名含中文时必需）。
-- **Gradle 用户目录**：本机已设 `GRADLE_USER_HOME=C:\Android\.gradle`（原默认 `C:\Users\凯\.gradle` 含中文，会致测试 Worker 的 @argfile 被 GBK 误读而 ClassNotFound；换机器中文用户名同样必设）。
+- **Gradle 用户目录**：本机已设 `GRADLE_USER_HOME=C:\Android\.gradle`（原默认 `C:\Users\<中文用户名>\.gradle` 含中文，会致测试 Worker 的 @argfile 被 GBK 误读而 ClassNotFound；换机器中文用户名同样必设）。
 
 ## 四、CI（提交即构建 + 静态检查）
 
