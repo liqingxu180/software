@@ -355,14 +355,16 @@ class Qwen:
 
 
 # ---------------- 工厂 ----------------
-# 必须是**模块级**函数：server.py 的 /ocr、/asr、/formula 都写 `llm.default_client()`。
+# 必须是**模块级**函数：media_api.py 的 /ocr、/asr、/formula 都调 `llm.default_client("multimodal")`。
 # （曾经误放进类里当 staticmethod，三处调用会 AttributeError —— test_llm_endpoints 有回归断言）
-def default_client(capability: str = "text") -> Qwen:
+def default_client(capability: str = "multimodal") -> Qwen:
     """默认客户端：Key 与端点由环境变量决定（见 _env_key / _env_base）。
 
-    capability="text"（默认）→ Token Plan 优先；
-    capability="multimodal"（/ocr /asr /formula）→ 两套 Key 都在时优先按量付费端点
-    （视觉/音频模型只在公共端点；见 _env_key 的说明）。
+    默认 capability="multimodal"（/ocr /asr /formula 用）：
+      两套 Key 都在时优先按量付费端点（视觉/音频模型只在公共端点）；
+      只有 Token Plan 时退到它（可能拿不到视觉/音频 → 降级，不伪造）。
+    文本（/structure 走 rag.get_llm，不经这里）若要显式请求：default_client("text")
+      → Token Plan 优先。
     """
     key = _env_key(capability)
     return Qwen(key=key) if key else Qwen()

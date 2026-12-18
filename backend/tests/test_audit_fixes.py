@@ -456,6 +456,7 @@ class TestM1KeyPreference(_EnvCleanMixin, unittest.TestCase):
         os.environ["STUDYFLOW_TOKENPLAN_KEY"] = "sk-sp-abc"
         os.environ["STUDYFLOW_BAILIAN_KEY"] = "sk-payg"
         self.assertEqual(llm.default_client("multimodal").key, "sk-payg")
+        self.assertEqual(llm.default_client().key, "sk-payg")   # 默认 capability 就是 multimodal
         self.assertEqual(llm.default_client("multimodal").base, llm.DEFAULT_BASE)
         self.assertEqual(llm.default_client("multimodal").asr_model, llm.DEFAULT_ASR_MODEL)
         # 文本仍 Token Plan 优先
