@@ -31,7 +31,7 @@ echo    Key check:
 if not "%STUDYFLOW_TOKENPLAN_KEY%"=="" echo      STUDYFLOW_TOKENPLAN_KEY is set
 if not "%STUDYFLOW_BAILIAN_KEY%"=="" echo      STUDYFLOW_BAILIAN_KEY is set
 if not "%DASHSCOPE_API_KEY%"=="" echo      DASHSCOPE_API_KEY is set
-if "%STUDYFLOW_TOKENPLAN_KEY%%STUDYFLOW_BAILIAN_KEY%%DASHSCOPE_API_KEY%"=="" echo      NO KEY - degraded mode: /structure /ocr /asr /formula return degraded
+if "%STUDYFLOW_TOKENPLAN_KEY%%STUDYFLOW_BAILIAN_KEY%%DASHSCOPE_API_KEY%"=="" echo      NO KEY - local/degraded mode: /structure is local; /ocr /asr /formula degrade only when no media is sent (never 500)
 echo.
 echo    Press Ctrl+C to stop.
 echo ============================================================

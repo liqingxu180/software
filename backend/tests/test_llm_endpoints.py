@@ -100,8 +100,9 @@ class TestModelSelection(_Base):
 class TestDefaultClientIsModuleLevel(_Base):
     """回归断言：default_client 必须是**模块级**函数。
 
-    server.py 的 /ocr、/asr、/formula 三处都写 `llm.default_client()`；
+    media_api.py 的 /ocr、/asr、/formula 三处都写 `llm.default_client("multimodal")`；
     它一旦被挪进类里当 staticmethod，这三个路由会 AttributeError 而 500。
+    （2026-12-18 复核：调用点已从 server.py 移到 media_api.py，默认参数改为 multimodal）
     """
 
     def test_module_level_callable_exists(self):

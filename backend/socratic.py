@@ -62,8 +62,14 @@ def as_bool(v) -> bool:
 
     HTTP JSON 里 "false" / "0" 是**非空字符串**，bool("false") 为 True：
     诊断会被算成全对、三条掌握阈值会被当成全满足、diagnosis_triggered 会解锁 D。
-    只认：bool 本身；dict 取 correct；字符串只认
-    1/true/yes/y/对/正确/会；其余（含 "false"、"0"、"否"、空串、None、其它类型）一律 False。
+
+    白名单（R3，2026-12-18 复核收口）：
+      · bool 本身
+      · dict → 取其 "correct" 字段递归
+      · str → 仅 1/true/yes/y/对/正确/会 为真（"false"/"0"/"否"/空串 为假）
+      · 数字 → **仅 1 为真**（0 及其它数字、NaN 都算假）
+      · 其它任何类型（list / tuple / set / 非空 dict 无 correct / None…）→ **一律 False**
+        不能 `return bool(v)`：那样 [false]、["false"]、5 都会被当 True。
     """
     if isinstance(v, bool):
         return v
@@ -71,7 +77,9 @@ def as_bool(v) -> bool:
         return as_bool(v.get("correct"))
     if isinstance(v, str):
         return v.strip().lower() in ("1", "true", "yes", "y", "对", "正确", "会")
-    return bool(v)
+    if isinstance(v, (int, float)):
+        return v == 1
+    return False
 
 
 # 兼容旧内部调用名

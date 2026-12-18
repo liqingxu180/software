@@ -291,12 +291,15 @@ def assignment_review(data: dict):
     pl = _payload(ses or {})
     # kp_id / qid 必须真实存在（否则 mastery_record 的外键会让 INSERT 抛
     # IntegrityError → HTTP 500）。无效就置空，不把 FK 异常留给 HTTP 层。
+    ignored = []        # R8：被丢弃的无效外键要显式告诉调用方，不能静默置空
     kp_id = str(data.get("kp_id") or "")
     if kp_id and not store.get_knowledge_point(kp_id):
         kp_id = ""
+        ignored.append("kp_id")
     qid = str(data.get("qid") or "")
     if qid and not store.get_question(qid):
         qid = ""
+        ignored.append("qid")
     pl["review"] = review
     pl["reviewed_at"] = _now()
     review["record"] = "错题本记录"
@@ -308,7 +311,8 @@ def assignment_review(data: dict):
         error_type=str(data.get("error_type") or "复盘未掌握"),
         first_cause=review["why_wrong"], payload=pl)
     out = {"aid": aid, "complete": True, "masteryId": res["mastery_id"],
-           "review": review, "steps": st["steps"], "degraded": False}
+           "review": review, "steps": st["steps"], "ignored": ignored,
+           "degraded": False}
     if res.get("duplicate"):
         out["idempotent"] = True
     return 200, out

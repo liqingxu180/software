@@ -260,6 +260,10 @@ def ingest_document(
     version: str = "v1",
     confidence: float = 1.0,
     conn: sqlite3.Connection | None = None,
+    filename: str = "",
+    path: str = "",
+    mime: str = "",
+    kind: str = "text",
 ) -> dict:
     own = conn is None
     conn = conn or _connect()
@@ -285,19 +289,23 @@ def ingest_document(
                 (cid, len(vec), sqlite3.Binary(_pack_vec(vec))),
             )
             n += 1
-        # M7（2026-12-18 审核）：document 表之前只有 schema/CRUD/测试，没有任何生产写入。
-        # 在同一个事务里登记源文件（bytes + sha256 指纹 → find_document_by_sha 可用于去重）。
+        # M7（审核）：document 表之前只有 schema/CRUD/测试，没有任何生产写入。
+        # 在同一个事务里登记源文件（bytes + sha256 指纹，可供 find_document_by_sha 查重）。
+        # R6（2026-12-18 复核）：补 filename/path/mime/kind —— /ingest 可透传。
         try:
             raw = text.encode("utf-8") if isinstance(text, str) else b""
             conn.execute(
                 """INSERT INTO document
-                   (doc_id, bytes, sha256, kind, course, chapter, source, version, captured_at)
-                   VALUES (?,?,?,?,?,?,?,?,?)
+                   (doc_id, filename, path, mime, bytes, sha256, kind, course, chapter,
+                    source, version, captured_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(doc_id) DO UPDATE SET
+                     filename=excluded.filename, path=excluded.path, mime=excluded.mime,
                      bytes=excluded.bytes, sha256=excluded.sha256, kind=excluded.kind,
                      course=excluded.course, chapter=excluded.chapter,
                      source=excluded.source, version=excluded.version""",
-                (doc_id, len(raw), hashlib.sha256(raw).hexdigest(), "text",
+                (doc_id, filename or "", path or "", mime or "", len(raw),
+                 hashlib.sha256(raw).hexdigest(), kind or "text",
                  course, chapter, source, version, time.strftime("%Y-%m-%dT%H:%M:%S")))
         except Exception:  # noqa: BLE001
             pass          # 登记失败不影响导入本身
@@ -316,6 +324,8 @@ def ingest_file(path: str, **meta) -> dict:
     # server.SEED_META 把它一起传进来（B3 提交 918e81d 加入），空库首次启动会
     # TypeError 直接起不来（已有数据的库因为 chunks>0 跳过种子，才没暴露）。
     meta.pop("importance", None)
+    meta.setdefault("filename", os.path.basename(path))
+    meta.setdefault("path", path)
     return ingest_document(doc_id, text, **meta)
 
 

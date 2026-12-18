@@ -283,6 +283,7 @@ class TokenPlanLLM:
             api_key
             or os.environ.get(TOKENPLAN_KEY_ENV, "")
             or os.environ.get("STUDYFLOW_BAILIAN_KEY", "")
+            or os.environ.get("DASHSCOPE_API_KEY", "")   # R5：get_llm() 认这个变量，这里也要认
         )
         self.timeout = timeout
         self.model = model

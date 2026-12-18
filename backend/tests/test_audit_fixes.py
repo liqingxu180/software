@@ -447,6 +447,117 @@ class TestH8HttpParsing(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(obj.get("step"), "diagnose")
 
+    def test_deep_nested_json_400(self):
+        """R2a：10 万层嵌套数组 → RecursionError，应 400（不是 500）。"""
+        body = b"[" * 100000 + b"0" + b"]" * 100000
+        code, obj = self._raw(self._req(body, len(body)))
+        self.assertEqual(code, 400, f"深嵌套 JSON 实际 {code}: {obj}")
+        self.assertEqual(obj.get("error"), "invalid_json")
+
+
+class TestR2bMaxBodyEnv(unittest.TestCase):
+    """R2b：STUDYFLOW_MAX_BODY 非法/非正 → 回退 64MB，不能 import 就炸。"""
+
+    def test_invalid_value_falls_back(self):
+        for bad in ("abc", "0", "-5", "1.5", "  "):
+            with mock.patch.dict(os.environ, {"STUDYFLOW_MAX_BODY": bad}):
+                self.assertEqual(server._env_max_body(), 64 * 1024 * 1024, f"{bad!r}")
+
+    def test_valid_value_used(self):
+        with mock.patch.dict(os.environ, {"STUDYFLOW_MAX_BODY": "1024"}):
+            self.assertEqual(server._env_max_body(), 1024)
+
+    def test_import_with_bad_env_does_not_crash(self):
+        import subprocess
+        env = dict(os.environ)
+        env["STUDYFLOW_MAX_BODY"] = "abc"
+        env["PYTHONPATH"] = BACKEND
+        r = subprocess.run([sys.executable, "-c",
+                            "import server; print(server.Handler.MAX_BODY)"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        self.assertIn(str(64 * 1024 * 1024), r.stdout)
+
+
+class TestR3AsBoolTightened(unittest.TestCase):
+    """R3：非空容器 / 非零数字不再按 truthiness 判真。"""
+
+    def test_non_bool_containers_and_numbers_are_false(self):
+        for v in ([False], ["false"], [1], (False,), {"a": 1}, 5, -1, 2, 0.5, {0}):
+            self.assertFalse(socratic.as_bool(v), f"{v!r} 应为 False")
+
+    def test_one_and_zero_are_booleans(self):
+        self.assertTrue(socratic.as_bool(1))
+        self.assertFalse(socratic.as_bool(0))
+        self.assertTrue(socratic.as_bool({"correct": 1}))
+        self.assertFalse(socratic.as_bool({"correct": [False]}))
+
+    def test_http_correct_list_false_is_false(self):
+        store.init_db()
+        code, s = study_api.socratic_start({"kp_name": "R3 点", "n": 3})
+        sid = s["sid"]
+        for _ in range(3):
+            code, r = study_api.socratic_answer({"sid": sid, "correct": [False]})
+        self.assertEqual(r["step"], "scaffold")
+        ses = store.get_socratic(sid)
+        self.assertEqual(json.loads(ses["payload"])["diagnosis"]["ratio"], 0.0)
+        code, r = study_api.assignment_start(
+            {"question": "题", "mode": "D", "diagnosis_triggered": [False]})
+        self.assertEqual(r["mode"], "A")
+
+
+class TestR5TokenPlanLegacyKey(_EnvCleanMixin, unittest.TestCase):
+    """R5：DASHSCOPE_API_KEY 填的是 sk-sp- 时，rag.get_llm() 也要真拿到 key。"""
+
+    def test_get_llm_tokenplan_reads_legacy_var(self):
+        os.environ["DASHSCOPE_API_KEY"] = "sk-sp-legacy"
+        obj = rag.get_llm()
+        self.assertIsNotNone(obj)
+        self.assertTrue(getattr(obj, "ready", False))
+        self.assertEqual(obj.api_key, "sk-sp-legacy")
+
+
+class TestR6DocumentMeta(unittest.TestCase):
+    """R6：document 登记补齐 filename/path/mime/kind。"""
+
+    def test_metadata_columns_stored(self):
+        store.init_db()
+        doc_id = "doc_meta_" + uuid.uuid4().hex[:6]
+        store.ingest_document(doc_id, "正文。", course="课", chapter="章",
+                              filename="课件.pdf", path="/data/课件.pdf",
+                              mime="application/pdf", kind="pdf")
+        d = store.get_document(doc_id)
+        self.assertEqual(d["filename"], "课件.pdf")
+        self.assertEqual(d["path"], "/data/课件.pdf")
+        self.assertEqual(d["mime"], "application/pdf")
+        self.assertEqual(d["kind"], "pdf")
+
+
+class TestR8IgnoredFields(unittest.TestCase):
+    """R8：无效 qid/kp_id 被置空时，响应要显式列出 ignored。"""
+
+    def setUp(self):
+        store.init_db()
+
+    def test_invalid_qid_reported(self):
+        code, st = study_api.assignment_start({"question": "题", "mode": "A"})
+        code, body = study_api.assignment_review(
+            {"aid": st["aid"], "why_wrong": "a", "key_point": "b", "similar": "c",
+             "qid": "no_such_q", "kp_id": "no_such_kp"})
+        self.assertEqual(code, 200)
+        self.assertIn("qid", body.get("ignored") or [])
+        self.assertIn("kp_id", body.get("ignored") or [])
+
+    def test_valid_ids_not_reported(self):
+        store.add_knowledge_point("kp_r8", "课", "章", "点")
+        store.add_question("q_r8", "kp_r8", "题干")
+        code, st = study_api.assignment_start({"question": "题", "mode": "A"})
+        code, body = study_api.assignment_review(
+            {"aid": st["aid"], "why_wrong": "a", "key_point": "b", "similar": "c",
+             "qid": "q_r8", "kp_id": "kp_r8"})
+        self.assertEqual(body.get("ignored"), [])
+
 
 # =========================================================================== #
 # M 项

@@ -47,7 +47,7 @@ python -m unittest discover -s backend/tests
 #   B07 confidence 返回 / P02 二进制向量兼容读 / E01–E05 HTTP 层契约（临时端口）
 ```
 
-当前状态：**377 passed**（2026-12-18 复核，含多模态/文档/调度/评分/审核回归等）。测试库写在 `backend/data/test-*.sqlite3` / `s4s5-*.sqlite3`，跑完自动删除。
+当前状态：**388 passed**（2026-12-18 复核，含多模态/文档/调度/评分/审核回归等）。测试库写在 `backend/data/test-*.sqlite3` / `s4s5-*.sqlite3`，跑完自动删除。
 
 ## 接口清单
 
@@ -120,8 +120,8 @@ python -m unittest discover -s backend/tests
 | `socratic.py` / `assignment.py` / `text_guard.py` | 规则引擎（诊断/追问/阈值/漏洞卡；A–D 模式与 D 触发；`as_bool` 严格布尔；答案泄露检测共用实现） |
 | `llm.py` | 多模态客户端（两套 Key 按能力选择；429/5xx 重试；公式围栏清洗） |
 | `ocr_local.py` | 端侧 OCR（Windows.Media.Ocr 常驻 worker，稳态 121 ms） |
-| `document` 表 / `chunk.start_ms,end_ms` | 源文件登记（`/ingest` 自动写 bytes+sha256）+ 音视频可溯源（`chunk.start_ms/end_ms` 目前仅 schema 预留） |
-| `tests/test_media_api.py` / `test_study_api.py` / `test_audit_fixes.py` | 26 / 47 / 45 个多模态、状态机与 2026-12-18 审核回归用例 |
+| `document` 表 / `chunk.start_ms,end_ms` | 源文件登记（`/ingest` 自动写 filename/path/mime/kind/bytes+sha256）+ 音视频可溯源（`chunk.start_ms/end_ms` 目前仅 schema 预留） |
+| `tests/test_media_api.py` / `test_study_api.py` / `test_audit_fixes.py` | 26 / 47 / 56 个多模态、状态机与 2026-12-18 审核/复核回归用例 |
 | `tests/test_structure_llm.py` | **13** 个 `/structure` 真 LLM 用例（全 mock，无网络/DB；src 本地铁律、降级、JSON 围栏） |
 | `seed/` | 两份样例资料（理工 + 人文，跨专业场景） |
 

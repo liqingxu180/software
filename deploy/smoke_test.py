@@ -3,9 +3,10 @@
 用法：
     python deploy/smoke_test.py --base http://127.0.0.1:8000
 
-默认只做**不发媒体、不花钱**的检查（无图/无音频 → 走降级路径），
+默认只做**不发媒体、不花钱、只读**的检查（无图/无音频 → 走降级路径），
 同时验证「无 Key 时正确降级而不是 500」这一契约。
 加 `--image <路径>` / `--audio <路径>` 才会真的发媒体（会调用云端、产生费用）。
+默认**不写库**；加 `--write` 才跑 `/socratic/start`、`/assignment/start` 两项写库检查（建议只对测试库用）。
 
 M10（2026-12-18 审核）：以前有个 `--deep` 参数只打印一句话，其实什么也不发 —— 已删掉，
 换成真正会发请求的 `--image` / `--audio`。
@@ -104,16 +105,22 @@ def _check_media(base: str, check) -> None:
     check("/ocr 空 body 不 5xx", s < 500, f"HTTP {s}")
 
 
-def _check_study(base: str, check) -> None:
-    """苏格拉底四步 / 四级作业模式 / 漏洞卡 / 出题排序。"""
-    s, b = post(base, "/socratic/start",
-                {"course": "冒烟课", "kp_name": "冒烟点", "n": 3})
-    ok = s == 200 and b.get("step") == "diagnose" and len(b.get("questions") or []) == 3
-    check("/socratic/start 3 个诊断题", ok, f"step={b.get('step')}")
+def _check_study(base: str, check, write: bool = False) -> None:
+    """苏格拉底四步 / 四级作业模式 / 漏洞卡 / 出题排序。
 
-    s, b = post(base, "/assignment/start", {"question": "冒烟题"})
-    ok = s == 200 and b.get("mode") in ("A", "B", "C")
-    check("/assignment/start 默认 A/B/C", ok, f"mode={b.get('mode')}")
+    R7（2026-12-18 复核）：/socratic/start 与 /assignment/start 会**写库**
+    （socratic_session / assignment_session）。默认**只读**，只在 `--write`
+    时才跑这两项 —— 否则按 README 每跑一次冒烟就往生产 DB 里多一批会话。
+    """
+    if write:
+        s, b = post(base, "/socratic/start",
+                    {"course": "冒烟课", "kp_name": "冒烟点", "n": 3})
+        ok = s == 200 and b.get("step") == "diagnose" and len(b.get("questions") or []) == 3
+        check("/socratic/start 3 个诊断题", ok, f"step={b.get('step')}")
+
+        s, b = post(base, "/assignment/start", {"question": "冒烟题"})
+        ok = s == 200 and b.get("mode") in ("A", "B", "C")
+        check("/assignment/start 默认 A/B/C", ok, f"mode={b.get('mode')}")
 
     s, b = get(base, "/hole_cards")
     ok = s == 200 and isinstance(b.get("cards"), list)
@@ -157,6 +164,8 @@ def main():
     ap.add_argument("--base", default="http://127.0.0.1:8000")
     ap.add_argument("--image", default="", help="真发一张图做 OCR（会调云端、产生费用）")
     ap.add_argument("--audio", default="", help="真发一段音频做 ASR（会调云端、产生费用）")
+    ap.add_argument("--write", action="store_true",
+                    help="额外跑写入类检查（/socratic/start、/assignment/start 会落库；建议只对测试库用）")
     args = ap.parse_args()
     base = args.base.rstrip("/")
 
@@ -172,7 +181,7 @@ def main():
         return 1
     _check_core(base, check)
     _check_media(base, check)
-    _check_study(base, check)
+    _check_study(base, check, write=args.write)
     if args.image:
         _check_deep_image(base, args.image, check)
     if args.audio:

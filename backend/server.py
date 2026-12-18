@@ -327,6 +327,26 @@ def build_plan_template() -> dict:
     }
 
 
+def _env_max_body() -> int:
+    """请求体上限：默认 64MB；STUDYFLOW_MAX_BODY 非法/非正 → 回退 64MB 并告警（R2b）。
+
+    以前是在类定义里直接 int(...)，一个手误会让服务在 **import 阶段** 就 ValueError。
+    """
+    default = 64 * 1024 * 1024
+    raw = (os.environ.get("STUDYFLOW_MAX_BODY") or "").strip()
+    if not raw:
+        return default
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        sys.stderr.write(f"[backend] warn: STUDYFLOW_MAX_BODY={raw!r} 非法，回退 {default}\n")
+        return default
+    if v <= 0:
+        sys.stderr.write(f"[backend] warn: STUDYFLOW_MAX_BODY={v} 必须为正，回退 {default}\n")
+        return default
+    return v
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "StudyFlowBackend/0.4"
     # H8：连接级超时（秒）—— 防止慢连接无限占住 ThreadingHTTPServer 的线程
@@ -370,8 +390,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(204, None)
 
     # H8（2026-12-18 审核）：请求体上限。默认 64MB（音频 base64 上限 48MB + JSON 包装），
-    # 可用 STUDYFLOW_MAX_BODY 覆盖。超过直接 400，不读入内存。
-    MAX_BODY = int(os.environ.get("STUDYFLOW_MAX_BODY") or 64 * 1024 * 1024)
+    # 可用 STUDYFLOW_MAX_BODY 覆盖（非法/非正回退默认并告警，见 _env_max_body）。
+    MAX_BODY = _env_max_body()
 
     def _json_body(self):
         try:
@@ -395,6 +415,11 @@ class Handler(BaseHTTPRequestHandler):
             return None
         try:
             data = json.loads(text or "{}")
+        except RecursionError:
+            # R2a（2026-12-18 复核）：10 万层嵌套数组会抛 RecursionError（不是 ValueError），
+            # 不单独捕获就会落到 _safe → 500。
+            self._error(400, "invalid_json", "JSON nesting is too deep", "PARSE")
+            return None
         except (json.JSONDecodeError, ValueError):
             self._error(400, "invalid_json", "body is not valid JSON", "PARSE")
             return None
@@ -639,7 +664,8 @@ class Handler(BaseHTTPRequestHandler):
                         source=data.get("source", ""), version=data.get("version", "v1"),
                     )
                 meta = {k: data.get(k, "") for k in
-                        ("course", "chapter", "kp_name", "kp_id", "difficulty", "source", "version")}
+                        ("course", "chapter", "kp_name", "kp_id", "difficulty", "source", "version",
+                         "filename", "path", "mime", "kind")}
                 self._send(200, store.ingest_document(doc_id, data["text"], **meta))
                 return
             if p == "/structure":

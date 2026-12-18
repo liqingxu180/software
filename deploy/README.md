@@ -63,8 +63,16 @@ python deploy/smoke_test.py --base http://127.0.0.1:8000
 ```
 
 冒烟覆盖：`/health`、`/stats`、`/search`、`/ocr`、`/asr`、`/formula`、
-`/structure`、`/review/ranking`、`/socratic/start`、`/assignment/start`、`/hole_cards`
-—— 并断言**无 Key 时正确降级（不是 500）**。
+`/structure`、`/review/ranking`、`/hole_cards`、超大输入守卫、空 body
+—— 默认共 **11 项、只读、不落库**，并断言**无 Key 时正确降级（不是 500）**。
+
+写入类检查（`/socratic/start`、`/assignment/start` 会建会话）需要显式：
+
+```bash
+python deploy/smoke_test.py --base http://127.0.0.1:8000 --write   # 13 项（会对该 DB 写少量会话）
+```
+
+> 生产库不要加 `--write`；要跑写检查请指向测试库。
 
 **真的发媒体**（会调云端、产生费用）要显式给路径：
 
@@ -112,6 +120,10 @@ sqlite3 backend/data/kb.sqlite3 ".backup 'kb.backup.sqlite3'"
 
 ```bash
 cd <仓库根>
+# R4：容器内是 uid 10001 的 studyflow 用户；bind mount 会覆盖镜像里的 chown，
+# 所以 Linux 宿主机首次必须让 deploy/data 对该 uid 可写（Docker Desktop 上也建议做）
+mkdir -p deploy/data
+sudo chown -R 10001:10001 deploy/data
 docker compose -f deploy/docker-compose.yml up -d
 docker compose -f deploy/docker-compose.yml logs -f
 ```
