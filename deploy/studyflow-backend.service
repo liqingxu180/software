@@ -1,0 +1,30 @@
+# StudyFlow 后端 systemd unit（可选，Linux 服务器）
+#
+#   sudo cp deploy/studyflow-backend.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now studyflow-backend
+#   sudo systemctl status studyflow-backend
+#
+# 假设仓库放在 /opt/studyflow（按实际改）。Key 建议放 EnvironmentFile（别写进 unit）。
+
+[Unit]
+Description=StudyFlow backend (Python stdlib HTTP, no pip deps)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/studyflow
+Environment=HOST=0.0.0.0
+Environment=PORT=8000
+# 可选：把 Key 放这个文件（推荐），文件里写 STUDYFLOW_BAILIAN_KEY=sk-xxx
+EnvironmentFile=-/etc/studyflow/backend.env
+ExecStart=/usr/bin/python3 /opt/studyflow/backend/server.py
+Restart=on-failure
+RestartSec=3
+# 只读加固（可选）：数据目录需要可写
+# NoNewPrivileges=true
+# ProtectSystem=full
+# ReadWritePaths=/opt/studyflow/backend/data
+
+[Install]
+WantedBy=multi-user.target

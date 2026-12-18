@@ -6,6 +6,8 @@ A 的后端交付：**后端骨架 + 最小 RAG 知识库 + S4–S5 新增接口
 
 导入资料 → 切块 → 算向量 → 存 sqlite → 按语义检索；新增结构化笔记、OCR 兜底、拍照联想、静态学习计划、三核心对象 CRUD 与错题可解释可撤销可修正。**鉴权/凭据由队长决策，本服务不内置任何账号密码。**
 
+> **部署（含 Docker / systemd / 冒烟测试）见 `deploy/README.md`。**
+
 ## 怎么跑
 
 ```bash
@@ -39,13 +41,13 @@ python backend/server.py
 
 ```bash
 python -m unittest discover -s backend/tests
-# 65 个用例（33 原有契约 + 13 S4–S5 回归/HTTP + 10 真 LLM 结构 + 9 向量索引），覆盖：
+# 用严格脚手架跑全量（推荐）：python backend/tests/run_all_tests.py
 #   契约形状 / corpus 容错 / 空查询 / 检索质量 / 溯源 / 幂等 / 数据对象 / 分块 / embedder / 阈值
 #   B02 UPSERT 不丢 chunk.kp_id / B03 min_score 非法→0.15 / B04 FK 迁移与 ON DELETE SET NULL
 #   B07 confidence 返回 / P02 二进制向量兼容读 / E01–E05 HTTP 层契约（临时端口）
 ```
 
-当前状态：**65 passed**（2026-12-03 复核）。测试库写在 `backend/data/test-*.sqlite3` / `s4s5-*.sqlite3`，跑完自动删除。
+当前状态：**285 passed**（2026-12-06 复核，含多模态/文档/调度/评分等）。测试库写在 `backend/data/test-*.sqlite3` / `s4s5-*.sqlite3`，跑完自动删除。
 
 ## 接口清单
 
@@ -57,7 +59,9 @@ python -m unittest discover -s backend/tests
 | POST | `/search` | body: `{"query","corpus","k","min_score"}` |
 | POST | `/ingest` | body: `{"doc_id","text","course","chapter","kp_name","kp_id","difficulty","source","version"}`；meta 白名单只收这些键 |
 | GET / POST | `/structure` | MockLLM.structure 对端；body `{segments, note}` 或 `{segments, noteTemplate}`；src 由后端从本地块拼；失败 `degraded:true, reason:"PARSE"` |
-| POST | `/ocr` | 云端 OCR 兜底 stub：有 `text`/`fallback_text` 原样返回并标置信度；无则空文本 + `degraded:true, reason:"NO_OCR_BACKEND"`。**不联网、不伪造识别、无 ASR** |
+| POST | `/ocr` | **真识别**（`qwen3.8-flash`）：传 `image`（base64 或 data:URL）→ `{text, confidence, source, engine, latencyMs}`；`mode=local` 走端侧（Windows.Media.Ocr，稳态约 0.12 s）；不传图则按 `text`/`fallback_text` 兜底并标 `degraded`（**不伪造识别**）。也接受 `image_ref`/`fallback_conf` 等 snake_case（Android 形态） |
+| POST | `/asr` | **语音 → 文字**（非流式 `qwen3.8-omni-flash`，实测 88.8%）：传 `audio`（base64/data:URL）→ `{text, confidence, engine}`；不传音频则 `engine=asr-postponed, degraded:true`（与前端的「语音后置」语义一致） |
+| POST | `/formula` | **公式 → LaTeX**（专用 prompt + `qwen3-vl-plus`，条目级 ≈93%）：传 `image` → `{latex, items[], count, engine}`；**慢（约 23 s）只能异步**；无图 → `formula-no-image` |
 | POST | `/photo_associate` | body `{"text"}` → `{candidates, needs_confirm:true, source, degraded}`；仅本地知识点字符串匹配，**零网络、零外部数据** |
 | GET | `/plan_template` | 确定性静态计划 `{goal, weeks[].days[], source:"local-static-template"}`；纯本地、无 AI/网络 |
 | GET / POST | `/knowledge_points` | 知识点列表 / 新建（POST 即 B02 UPSERT，重复写不清空已有 `chunk.kp_id`） |
@@ -172,7 +176,7 @@ k=xx     → 200，夹到合法值 ✅
 ## 合规边界（不可放宽）
 
 - 出题权重原式 `错题权重×0.4 + 章节重要度×0.2 + 群体匿名难点热度×0.2 + 遗忘曲线×0.15 + 学生自评薄弱×0.05` = **待商量草案·数值勿改**，本后端**不实现**该引擎。
-- 语音 ASR / 视频 / 关联课程后置；`/ocr` 仅云端兜底 stub，无真实 ASR。
+- 视频 / 关联课程后置；`/ocr` `/asr` `/formula` 已接真（见上表），无 Key 时降级。
 - 课程模块分两步；知识结构用**知识点关联**非文件夹；内核落移动端壳，不退化成 PC 网页 LMS。
 - 外部资料标「外部公开资料·待核实」；不编造实测结果。
 

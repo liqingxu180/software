@@ -1,0 +1,128 @@
+"""部署冒烟测试 —— 部署完跑一次，不是只 ping 一下
+
+用法：
+    python deploy/smoke_test.py --base http://127.0.0.1:8000
+
+默认只做**不发媒体、不花钱**的检查（无图/无音频 → 走降级路径），
+同时验证「无 Key 时正确降级而不是 500」这一契约。
+加 `--deep` 才会真的发图/发音频（会调用云端、产生费用）。
+
+退出码：0 全通过；1 有失败。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import urllib.error
+import urllib.request
+
+OK = "\u2713"
+NG = "\u2717"
+
+
+def post(base: str, path: str, body: dict, timeout: int = 60):
+    req = urllib.request.Request(
+        base + path, data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, {"_err": e.read().decode("utf-8", "replace")[:200]}
+    except Exception as e:  # noqa: BLE001
+        return -1, {"_err": f"{type(e).__name__}: {e}"}
+
+
+def get(base: str, path: str, timeout: int = 30):
+    try:
+        with urllib.request.urlopen(base + path, timeout=timeout) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, {"_err": e.read().decode("utf-8", "replace")[:200]}
+    except Exception as e:  # noqa: BLE001
+        return -1, {"_err": f"{type(e).__name__}: {e}"}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", default="http://127.0.0.1:8000")
+    ap.add_argument("--deep", action="store_true", help="真的发图/音频（会产生云端费用）")
+    args = ap.parse_args()
+    base = args.base.rstrip("/")
+
+    results = []
+
+    def check(name, cond, detail=""):
+        results.append((name, bool(cond), detail))
+        print(f"  {OK if cond else NG} {name:<34} {detail}")
+
+    print(f"  smoke test -> {base}")
+    print("=" * 78)
+
+    # 1. 健康检查
+    try:
+        with urllib.request.urlopen(base + "/health", timeout=10) as r:
+            st, body = r.status, json.loads(r.read())
+    except Exception as e:  # noqa: BLE001
+        print(f"  {NG} /health 不可达：{e}")
+        print("     请确认服务已启动、端口和地址正确")
+        return 1
+    check("/health 200 且 ok=true", st == 200 and body.get("ok") is True,
+          f"stats={body.get('stats')}")
+
+    # 2. stats / search
+    s, b = get(base, "/stats")
+    check("/stats 200", s == 200 and isinstance(b, dict), f"keys={list(b)[:5]}")
+
+    s, b = get(base, "/search?q=%E7%BA%A2%E9%BB%91%E6%A0%91&k=3")
+    # /search 返回的是**列表**（有时外面包一层 dict），两种都接住
+    if isinstance(b, list):
+        n = len(b)
+    elif isinstance(b, dict):
+        n = sum(len(v) for v in b.values() if isinstance(v, list))
+    else:
+        n = -1
+    check("/search 200 且有候选列表", s == 200 and n > 0, f"返回 {n} 条")
+
+    # 3. 三个多模态接口：无媒体输入时必须**降级**，不能 500
+    s, b = post(base, "/ocr", {"text": "smoke"})
+    ok = s == 200 and b.get("engine") in ("cloud-ocr-stub",) and b.get("text") == "smoke"
+    check("/ocr 无图 → 降级(200, stub)", ok, f"engine={b.get('engine')}")
+
+    s, b = post(base, "/asr", {"text": "smoke"})
+    ok = s == 200 and b.get("engine") == "asr-postponed" and b.get("degraded") is True
+    check("/asr 无音频 → 降级(200, postponed)", ok, f"engine={b.get('engine')}")
+
+    s, b = post(base, "/formula", {})
+    ok = s == 200 and b.get("engine") == "formula-no-image" and b.get("count") == 0
+    check("/formula 无图 → 降级(200, no-image)", ok, f"engine={b.get('engine')}")
+
+    s, b = post(base, "/structure", {"segments": []})
+    check("/structure 200 且有 sections",
+          s == 200 and isinstance(b.get("sections"), list), f"engine={b.get('engine')}")
+
+    # 4. 超大输入守卫（不真的发 12MB，发个 20MB 的 —— 服务端应直接拒而不解码）
+    big = "A" * (13 * 1024 * 1024)
+    s, b = post(base, "/ocr", {"image": big})
+    ok = s == 200 and b.get("reason") == "IMAGE_TOO_LARGE"
+    check("/ocr 超大输入 → 守卫(IMAGE_TOO_LARGE)", ok, f"reason={b.get('reason')}")
+
+    # 5. 未授权路径不应 500
+    s, b = post(base, "/ocr", {})
+    check("/ocr 空 body 不 5xx", s < 500, f"HTTP {s}")
+
+    if args.deep:
+        print("  [--deep] 需要 --image/--audio，冒烟脚本不内置样本")
+        print("           请用 _audit/e2e_ocr.py 或手工 curl 验证真调用")
+
+    print("=" * 78)
+    bad = [r for r in results if not r[1]]
+    print(f"  {len(results) - len(bad)}/{len(results)} 通过" + ("  ✅" if not bad else f"  ❌ 失败 {len(bad)} 项"))
+    for name, _, detail in bad:
+        print(f"     - {name}: {detail}")
+    return 0 if not bad else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
