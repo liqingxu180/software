@@ -206,5 +206,73 @@ class TestDegradedKeyConsistency(unittest.TestCase):
                 self.assertTrue(body.get("reason"), f"{fn.__name__} degraded 但无 reason")
 
 
+class TestDependencyFailuresNever500(unittest.TestCase):
+    """第 5 轮故障注入：依赖抛异常时，handler 不得把异常抛给 HTTP 层。"""
+
+    def test_default_client_raises(self):
+        from unittest import mock
+        def boom():
+            raise RuntimeError("boom")
+        with mock.patch.object(media_api.llm, "default_client", boom):
+            for fn, payload in ((media_api.handle_ocr, {"image": "QUJD"}),
+                                (media_api.handle_asr, {"audio": "QUJD"}),
+                                (media_api.handle_formula, {"image": "QUJD"})):
+                code, body = fn(payload)
+                self.assertEqual(code, 200, f"{fn.__name__} 依赖异常应仍返回 200")
+                self.assertTrue(body.get("degraded"))
+                self.assertIn("INTERNAL_ERROR", body.get("reason", ""))
+
+    def test_client_method_raises(self):
+        from unittest import mock
+
+        class Raising:
+            def ocr_image(self, *a, **k):
+                raise RuntimeError("x")
+
+            def asr_audio(self, *a, **k):
+                raise RuntimeError("x")
+
+            def formula_latex(self, *a, **k):
+                raise RuntimeError("x")
+
+        with mock.patch.object(media_api.llm, "default_client", lambda: Raising()):
+            for fn, payload in ((media_api.handle_ocr, {"image": "QUJD"}),
+                                (media_api.handle_asr, {"audio": "QUJD"}),
+                                (media_api.handle_formula, {"image": "QUJD"})):
+                code, body = fn(payload)
+                self.assertEqual(code, 200)
+                self.assertTrue(body.get("degraded"))
+
+    def test_ocr_local_raises(self):
+        from unittest import mock
+        with mock.patch.object(media_api.ocr_local, "ocr_local",
+                               side_effect=RuntimeError("local boom")):
+            code, body = media_api.handle_ocr({"image": "QUJD", "mode": "local"})
+            self.assertEqual(code, 200)
+            self.assertIn("engine", body)
+
+    def test_malformed_client_return_no_keyerror(self):
+        """客户端返回畸形（缺 engine / items 不是 list）→ 不得 KeyError。"""
+        from unittest import mock
+
+        class Weird:
+            def ocr_image(self, *a, **k):
+                return {"text": None, "confidence": "high", "engine": None, "latencyMs": "x"}
+
+            def asr_audio(self, *a, **k):
+                return {"text": 123}
+
+            def formula_latex(self, *a, **k):
+                return {"latex": None, "items": "not-a-list", "count": "many"}
+
+        with mock.patch.object(media_api.llm, "default_client", lambda: Weird()):
+            for fn, payload in ((media_api.handle_ocr, {"image": "QUJD"}),
+                                (media_api.handle_asr, {"audio": "QUJD"}),
+                                (media_api.handle_formula, {"image": "QUJD"})):
+                code, body = fn(payload)
+                self.assertEqual(code, 200)
+                self.assertIn("engine", body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

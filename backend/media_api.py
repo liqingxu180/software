@@ -104,7 +104,7 @@ def _conf(v, default: float = 0.5) -> float:
     return max(0.0, min(1.0, f))
 
 
-def handle_ocr(data: dict):
+def _handle_ocr_body(data: dict):
     """POST /ocr。有图真识别；`mode=local` 走端侧；否则兜底 stub（不伪造）。"""
     text = data.get("text") or data.get("fallback_text") or ""
     conf = _conf(data.get("confidence", data.get("fallback_confidence",
@@ -121,16 +121,16 @@ def handle_ocr(data: dict):
     if img and mode == "local":
         got = ocr_local.ocr_local(img, ".png" if "png" in mime else ".jpg")
         if got and got.get("text"):
-            return 200, {"text": got["text"], "confidence": _conf(got.get("confidence")),
-                         "source": src, "engine": got.get("engine", "on-device"),
+            return 200, {"text": str(got.get("text") or ""), "confidence": _conf(got.get("confidence")),
+                         "source": src, "engine": got.get("engine") or "on-device",
                          "latencyMs": int(got.get("latencyMs") or 0), "degraded": False}
         # 端侧不可用/失败 → 落到云端
 
     if img:
         got = llm.default_client().ocr_image(img, mime)
         if got and got.get("text"):
-            return 200, {"text": got["text"], "confidence": _conf(got.get("confidence")),
-                         "source": src, "engine": got.get("engine", "qwen"),
+            return 200, {"text": str(got.get("text") or ""), "confidence": _conf(got.get("confidence")),
+                         "source": src, "engine": got.get("engine") or "qwen",
                          "latencyMs": int(got.get("latencyMs") or 0), "degraded": False}
 
     return 200, {"text": text, "confidence": conf, "source": src,
@@ -138,7 +138,7 @@ def handle_ocr(data: dict):
                  "degraded": not bool(text), "reason": "" if text else "NO_OCR_BACKEND"}
 
 
-def handle_asr(data: dict):
+def _handle_asr_body(data: dict):
     """POST /asr。有音频真转写；否则回「语音后置」。"""
     text = data.get("text") or data.get("fallback_text") or ""
     conf = _conf(data.get("confidence", data.get("fallback_confidence",
@@ -153,15 +153,15 @@ def handle_asr(data: dict):
     if au:
         got = llm.default_client().asr_audio(au, fmt)
         if got and got.get("text"):
-            return 200, {"text": got["text"], "confidence": _conf(got.get("confidence")),
-                         "source": src, "engine": got.get("engine", "qwen"),
+            return 200, {"text": str(got.get("text") or ""), "confidence": _conf(got.get("confidence")),
+                         "source": src, "engine": got.get("engine") or "qwen",
                          "latencyMs": int(got.get("latencyMs") or 0), "degraded": False}
     return 200, {"text": text, "confidence": conf, "source": src,
                  "engine": "asr-postponed", "latencyMs": 0,
                  "degraded": True, "reason": "ASR_POSTPONED"}
 
 
-def handle_formula(data: dict):
+def _handle_formula_body(data: dict):
     """POST /formula。公式 → LaTeX（专用 prompt，与 /ocr 不同）。"""
     src = (data.get("imageRef") or data.get("ref")
            or data.get("image_ref") or "")
@@ -179,6 +179,48 @@ def handle_formula(data: dict):
         return 200, {"latex": "", "items": [], "count": 0, "source": src,
                      "engine": "formula-degraded", "latencyMs": 0,
                      "degraded": True, "reason": "CLOUD_UNAVAILABLE"}
-    return 200, {"latex": got["latex"], "items": got["items"], "count": got["count"],
-                 "source": src, "engine": got["engine"],
-                 "latencyMs": got["latencyMs"], "degraded": False}
+    items = got.get("items")
+    if not isinstance(items, list):
+        items = []
+    return 200, {"latex": got.get("latex") or "", "items": items,
+                 "count": int(got.get("count") or len(items)) if str(got.get("count", "")).isdigit()
+                 else len(items),
+                 "source": src, "engine": got.get("engine") or "qwen",
+                 "latencyMs": int(got.get("latencyMs") or 0), "degraded": False}
+
+# ---------------- 安全包装：依赖异常绝不变成 500 ----------------
+# 故障注入（R5）发现：default_client() 抛、客户端方法抛、ocr_local 抛，
+# 都会把异常直接抛给 HTTP 层。契约是「永不拒绝」，所以统一兜一层。
+
+
+def handle_ocr(data: dict):
+    """安全入口：_handle_ocr_body 抛任何异常都退回降级响应。"""
+    try:
+        return _handle_ocr_body(data)
+    except Exception as e:  # noqa: BLE001
+        return 200, {"text": str(data.get("text") or data.get("fallback_text") or ""),
+                     "confidence": _conf(data.get("confidence", 0.5)),
+                     "source": str(data.get("ref") or data.get("imageRef") or ""),
+                     "engine": "ocr-error", "latencyMs": 0,
+                     "degraded": True, "reason": f"INTERNAL_ERROR:{type(e).__name__}"}
+
+
+def handle_asr(data: dict):
+    try:
+        return _handle_asr_body(data)
+    except Exception as e:  # noqa: BLE001
+        return 200, {"text": str(data.get("text") or data.get("fallback_text") or ""),
+                     "confidence": _conf(data.get("confidence", 0.5)),
+                     "source": str(data.get("ref") or ""),
+                     "engine": "asr-error", "latencyMs": 0,
+                     "degraded": True, "reason": f"INTERNAL_ERROR:{type(e).__name__}"}
+
+
+def handle_formula(data: dict):
+    try:
+        return _handle_formula_body(data)
+    except Exception as e:  # noqa: BLE001
+        return 200, {"latex": "", "items": [], "count": 0,
+                     "source": str(data.get("ref") or ""),
+                     "engine": "formula-error", "latencyMs": 0,
+                     "degraded": True, "reason": f"INTERNAL_ERROR:{type(e).__name__}"}
