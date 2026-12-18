@@ -370,5 +370,33 @@ class TestIdempotency(unittest.TestCase):
         self.assertIn("A", r["allowedModes"])
 
 
+class TestResponseEnvelope(unittest.TestCase):
+    """第 15 轮：成功响应也要显式带 degraded（与 media_api 那套契约一致）。"""
+
+    def setUp(self):
+        store.init_db()
+
+    def test_threshold_payload_has_degraded(self):
+        code, s = study_api.socratic_start({"kp_name": "契约点", "n": 3})
+        sid = s["sid"]
+        for _ in range(3):
+            study_api.socratic_answer({"sid": sid, "correct": True})
+        code, r = study_api.socratic_answer({"sid": sid, "action": "skip"})
+        self.assertEqual(r["step"], "threshold")
+        self.assertIn("degraded", r)
+        self.assertIs(r["degraded"], False)
+
+    def test_hole_cards_has_degraded(self):
+        code, r = study_api.handle_get("/hole_cards", {})
+        self.assertIn("degraded", r)
+        self.assertIs(r["degraded"], False)
+
+    def test_session_get_has_degraded(self):
+        code, s = study_api.socratic_start({"kp_name": "契约点"})
+        code, r = study_api.handle_get("/socratic/session", {"id": [s["sid"]]})
+        self.assertIn("degraded", r)
+        self.assertIs(r["degraded"], False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

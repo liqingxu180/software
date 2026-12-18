@@ -58,6 +58,7 @@ def _threshold_payload(ses: dict, sid: str) -> tuple[int, dict]:
         "criteria": list(socratic.THRESHOLD_KEYS),
         "labels": dict(socratic.THRESHOLD_LABELS),
         "hint": "三条都满足才算讲清楚：能用自己话解释 / 能做变式题 / 能指出易错点",
+        "degraded": False,
     }
 
 
@@ -271,13 +272,13 @@ def handle_get(p: str, q: dict):
         except (TypeError, ValueError):
             limit = 200
         cards = store.list_hole_cards(course, status, limit)
-        return 200, {"cards": cards, "count": len(cards)}
+        return 200, {"cards": cards, "count": len(cards), "degraded": False}
     if p == "/socratic/session":
         sid = (q.get("id") or [""])[0]
         ses = store.get_socratic(sid) if sid else None
         if not ses:
             return _err(404, "session_not_found", f"no session {sid}")
-        return 200, {"session": {**ses, "payload": _payload(ses)}}
+        return 200, {"session": {**ses, "payload": _payload(ses)}, "degraded": False}
     return None
 
 
