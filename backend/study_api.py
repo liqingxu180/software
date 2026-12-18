@@ -148,6 +148,11 @@ def socratic_answer(data: dict):
                      "probeCount": pc, "maxProbes": socratic.MAX_PROBES, "degraded": False}
 
     # ---- 第 3/4 步：掌握阈值 → 漏洞卡 ----
+    # 幂等守卫：已经到 card 后**不能再次造卡**（重放请求会重复生成漏洞卡）。
+    if step == "card":
+        return 200, {"sid": sid, "step": "card", "passed": True,
+                     "card": pl.get("card") or {}, "holeCardId": pl.get("card_id") or "",
+                     "idempotent": True, "degraded": False}
     th = socratic.check_threshold(data.get("explain"), data.get("variation"), data.get("pitfall"))
     pl["threshold"] = th
     if not th["passed"]:
@@ -176,6 +181,8 @@ def socratic_answer(data: dict):
                                   "missing_threshold": card["missing_threshold"],
                                   "evidence": card["evidence"]},
                         status="open", created_at=card["created_at"])
+    pl["card"] = card
+    pl["card_id"] = hid
     store.save_socratic(sid, step="card", payload=pl)
     return 200, {"sid": sid, "step": "card", "passed": True, "card": card,
                  "holeCardId": hid, "degraded": False}
@@ -188,14 +195,18 @@ def assignment_start(data: dict):
     question = str(data.get("question") or "").strip()
     if not question:
         return _err(400, "missing_question", "question is required")
+    try:
+        attempts = int(data.get("attempts") or 0)
+    except (TypeError, ValueError):
+        attempts = 0          # 非数字（"abc"）不能抛 ValueError 变成 500
     unlocked = assignment.d_unlocked(
-        attempts=data.get("attempts") or 0,
+        attempts=attempts,
         self_rating=data.get("self_rating") or "",
         diagnosis_triggered=bool(data.get("diagnosis_triggered")))
     decision = assignment.request_mode(data.get("mode") or "A", unlocked["unlocked"])
     aid = "asg_" + uuid.uuid4().hex[:12]
     store.add_assignment_session(aid, question, str(data.get("answer_key") or ""),
-                                 decision["mode"], int(data.get("attempts") or 0),
+                                 decision["mode"], attempts,
                                  {"self_rating": data.get("self_rating") or ""}, _now())
     return 200, {
         "aid": aid, "mode": decision["mode"], "allowed": decision["allowed"],
@@ -219,6 +230,12 @@ def assignment_review(data: dict):
                      "hint": "必须走完复盘闭环（缺一不可）才会写入错题本", "degraded": False}
     ses = store.get_assignment_session(aid) if aid else None
     pl = _payload(ses or {})
+    # 幂等：同一个 aid 已复盘过，就别再写一条错题本（重放会重复扣分）
+    if pl.get("reviewed_at") and pl.get("mastery_id"):
+        review["record"] = "错题本记录"
+        return 200, {"aid": aid, "complete": True, "masteryId": pl["mastery_id"],
+                     "review": review, "steps": st["steps"], "idempotent": True,
+                     "degraded": False}
     pl["review"] = review
     pl["reviewed_at"] = _now()
     review["record"] = "错题本记录"
@@ -235,6 +252,7 @@ def assignment_review(data: dict):
         error_type=str(data.get("error_type") or "复盘未掌握"),
         first_cause=review["why_wrong"], mastery_status="未掌握",
         reason="D 模式强制复盘闭环")
+    pl["mastery_id"] = rid
     if ses:
         store.save_assignment_session(aid, payload=pl)
     return 200, {"aid": aid, "complete": True, "masteryId": rid,

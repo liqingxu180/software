@@ -316,5 +316,59 @@ class TestSeedImportRegression(unittest.TestCase):
         self.assertTrue(store.stats().get("chunks", 0) >= 1)
 
 
+class TestIdempotency(unittest.TestCase):
+    """第 12 轮：重复调用不得造出重复数据（漏洞卡 / 错题本）。"""
+
+    def setUp(self):
+        store.init_db()
+
+    def _reach_card(self, course):
+        code, s = study_api.socratic_start(
+            {"course": course, "kp_name": "幂等点", "chapter": "第1章", "n": 3})
+        sid = s["sid"]
+        for _ in range(3):
+            study_api.socratic_answer({"sid": sid, "correct": True})
+        study_api.socratic_answer({"sid": sid, "action": "skip"})
+        code, r = study_api.socratic_answer(
+            {"sid": sid, "explain": True, "variation": True, "pitfall": True})
+        return sid, r
+
+    def test_card_replay_does_not_create_duplicate(self):
+        course = "幂等课A"
+        sid, r1 = self._reach_card(course)
+        self.assertEqual(r1["step"], "card")
+        n1 = len(store.list_hole_cards(course=course))
+        for _ in range(3):
+            code, r2 = study_api.socratic_answer(
+                {"sid": sid, "explain": True, "variation": True, "pitfall": True})
+            self.assertEqual(r2["holeCardId"], r1["holeCardId"])
+            self.assertTrue(r2.get("idempotent"))
+        self.assertEqual(len(store.list_hole_cards(course=course)), n1)
+
+    def test_review_replay_does_not_duplicate_mastery(self):
+        store.add_knowledge_point("kp_idem2", "幂等课B", "第1章", "幂等点")
+        code, st = study_api.assignment_start(
+            {"question": "幂等题", "mode": "D", "attempts": 3})
+        aid = st["aid"]
+        payload = {"aid": aid, "why_wrong": "错", "key_point": "考点",
+                   "similar": "同类题", "kp_id": "kp_idem2"}
+        before = len(store.list_mastery_records(include_revoked=True))
+        code, r1 = study_api.assignment_review(payload)
+        mid = len(store.list_mastery_records(include_revoked=True))
+        code, r2 = study_api.assignment_review(payload)
+        after = len(store.list_mastery_records(include_revoked=True))
+        self.assertEqual(mid - before, 1)
+        self.assertEqual(after, mid, "重放不应再写一条错题本")
+        self.assertEqual(r2["masteryId"], r1["masteryId"])
+        self.assertTrue(r2.get("idempotent"))
+
+    def test_non_numeric_attempts_no_500(self):
+        code, r = study_api.assignment_start(
+            {"question": "x", "mode": "D", "attempts": "abc"})
+        self.assertEqual(code, 200)
+        self.assertEqual(r["mode"], "A")        # attempts 解析失败 → 0 → 未解锁
+        self.assertIn("A", r["allowedModes"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
