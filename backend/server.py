@@ -329,6 +329,8 @@ def build_plan_template() -> dict:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "StudyFlowBackend/0.4"
+    # H8：连接级超时（秒）—— 防止慢连接无限占住 ThreadingHTTPServer 的线程
+    timeout = 30
 
     def _send(self, code: int, payload) -> None:
         # B06：204/304 不允许 body（Content-Length:2 是踩过的坑）
@@ -367,16 +369,43 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:  # noqa: N802
         self._send(204, None)
 
+    # H8（2026-12-18 审核）：请求体上限。默认 64MB（音频 base64 上限 48MB + JSON 包装），
+    # 可用 STUDYFLOW_MAX_BODY 覆盖。超过直接 400，不读入内存。
+    MAX_BODY = int(os.environ.get("STUDYFLOW_MAX_BODY") or 64 * 1024 * 1024)
+
     def _json_body(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length else b"{}"
         try:
-            data = json.loads(raw or b"{}")
-        except json.JSONDecodeError:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            self._error(400, "bad_content_length", "Content-Length must be an integer", "PARSE")
+            return None
+        if length < 0 or length > self.MAX_BODY:
+            self._error(400, "bad_content_length",
+                        f"Content-Length must be in [0, {self.MAX_BODY}]", "PARSE")
+            return None
+        try:
+            raw = self.rfile.read(length) if length else b"{}"
+        except Exception:  # noqa: BLE001
+            self._error(400, "bad_body", "failed to read request body", "PARSE")
+            return None
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            self._error(400, "invalid_utf8", "body is not valid UTF-8", "PARSE")
+            return None
+        try:
+            data = json.loads(text or "{}")
+        except (json.JSONDecodeError, ValueError):
             self._error(400, "invalid_json", "body is not valid JSON", "PARSE")
             return None
         if not isinstance(data, dict):
             self._error(400, "body_must_be_object", "JSON body must be an object", "PARSE")
+            return None
+        # 孤立代理对（"\ud800" 这类 JSON 转义）会在后续 UTF-8 编码/落库时炸；这里提前 400
+        try:
+            json.dumps(data, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:
+            self._error(400, "invalid_unicode", "body contains unpaired surrogate", "PARSE")
             return None
         return data
 

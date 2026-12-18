@@ -20,14 +20,6 @@ from __future__ import annotations
 
 from text_guard import detect_answer_leak  # noqa: F401  (re-export：测试按 socratic.detect_answer_leak 调)
 
-__all__ = [
-    "STEPS", "MIN_DIAGNOSE_QUESTIONS", "MAX_DIAGNOSE_QUESTIONS", "MAX_PROBES",
-    "WEAK_RATIO", "SCAFFOLD_STEPS", "THRESHOLD_KEYS", "THRESHOLD_LABELS",
-    "diagnose_questions", "evaluate_diagnosis", "probe_prompt",
-    "should_stop_probing", "check_threshold", "scaffold_for",
-    "build_hole_card", "detect_answer_leak",   # re-export（text_guard）
-]
-
 STEPS = ("diagnose", "probe", "threshold", "card")
 
 MIN_DIAGNOSE_QUESTIONS = 3
@@ -51,10 +43,39 @@ _PROBE_TEMPLATES = (
 
 SCAFFOLD_STEPS = ("先看一个例子", "再看半成品步骤", "最后自己补关键一步")
 
+__all__ = [
+    "STEPS", "MIN_DIAGNOSE_QUESTIONS", "MAX_DIAGNOSE_QUESTIONS", "MAX_PROBES",
+    "WEAK_RATIO", "SCAFFOLD_STEPS", "THRESHOLD_KEYS", "THRESHOLD_LABELS",
+    "diagnose_questions", "evaluate_diagnosis", "probe_prompt",
+    "should_stop_probing", "check_threshold", "scaffold_for",
+    "build_hole_card", "as_bool", "detect_answer_leak",   # 最后一个是 text_guard 的 re-export
+]
+
 
 def _kp(kp_name) -> str:
     """空名兜底（诊断题与追问模板共用，避免两处常量漂移）。"""
     return (kp_name or "这个知识点").strip() or "这个知识点"
+
+
+def as_bool(v) -> bool:
+    """严格布尔解析 —— **不能直接用 bool()**。
+
+    HTTP JSON 里 "false" / "0" 是**非空字符串**，bool("false") 为 True：
+    诊断会被算成全对、三条掌握阈值会被当成全满足、diagnosis_triggered 会解锁 D。
+    只认：bool 本身；dict 取 correct；字符串只认
+    1/true/yes/y/对/正确/会；其余（含 "false"、"0"、"否"、空串、None、其它类型）一律 False。
+    """
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, dict):
+        return as_bool(v.get("correct"))
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "y", "对", "正确", "会")
+    return bool(v)
+
+
+# 兼容旧内部调用名
+_as_bool = as_bool
 
 
 # --------------------------------------------------------------------------- #
@@ -69,16 +90,6 @@ def diagnose_questions(kp_name: str, n: int = 4) -> list[str]:
         n = 4
     n = max(MIN_DIAGNOSE_QUESTIONS, min(MAX_DIAGNOSE_QUESTIONS, n))
     return [t.format(kp=kp) for t in _DIAGNOSE_TEMPLATES[:n]]
-
-
-def _as_bool(v) -> bool:
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, dict):
-        return bool(v.get("correct"))
-    if isinstance(v, str):
-        return v.strip().lower() in ("1", "true", "yes", "y", "对", "正确", "会")
-    return bool(v)
 
 
 def evaluate_diagnosis(answers) -> dict:
@@ -121,8 +132,9 @@ THRESHOLD_LABELS = {
 
 
 def check_threshold(explain=False, variation=False, pitfall=False) -> dict:
-    items = {"explain": bool(explain), "variation": bool(variation),
-             "pitfall": bool(pitfall)}
+    # 注意用 as_bool：JSON 里的 "false" 是非空字符串，bool("false") 会误判成满足
+    items = {"explain": as_bool(explain), "variation": as_bool(variation),
+             "pitfall": as_bool(pitfall)}
     missing = [k for k in THRESHOLD_KEYS if not items[k]]
     return {
         "criteria": items,

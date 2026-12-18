@@ -12,12 +12,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import json
 import os
 import sqlite3
 import struct
 import sys
+import time
 import threading
 import uuid
 from array import array
@@ -283,6 +285,22 @@ def ingest_document(
                 (cid, len(vec), sqlite3.Binary(_pack_vec(vec))),
             )
             n += 1
+        # M7（2026-12-18 审核）：document 表之前只有 schema/CRUD/测试，没有任何生产写入。
+        # 在同一个事务里登记源文件（bytes + sha256 指纹 → find_document_by_sha 可用于去重）。
+        try:
+            raw = text.encode("utf-8") if isinstance(text, str) else b""
+            conn.execute(
+                """INSERT INTO document
+                   (doc_id, bytes, sha256, kind, course, chapter, source, version, captured_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(doc_id) DO UPDATE SET
+                     bytes=excluded.bytes, sha256=excluded.sha256, kind=excluded.kind,
+                     course=excluded.course, chapter=excluded.chapter,
+                     source=excluded.source, version=excluded.version""",
+                (doc_id, len(raw), hashlib.sha256(raw).hexdigest(), "text",
+                 course, chapter, source, version, time.strftime("%Y-%m-%dT%H:%M:%S")))
+        except Exception:  # noqa: BLE001
+            pass          # 登记失败不影响导入本身
         conn.commit()
     result = {"doc_id": doc_id, "chunks": n, "embedder": emb.name}
     if own:
@@ -513,7 +531,8 @@ def stats(conn: sqlite3.Connection | None = None) -> dict:
         "knowledge_point": q("SELECT COUNT(*) FROM knowledge_point"),
         "question": q("SELECT COUNT(*) FROM question"),
         "mastery_record": q("SELECT COUNT(*) FROM mastery_record"),
-        "db": db_path(),
+        # M11（审核）：/health 与 /stats 对外，不暴露本机绝对路径（只给文件名）
+        "db": os.path.basename(db_path()),
     }
     if own:
         conn.close()

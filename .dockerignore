@@ -1,0 +1,19 @@
+# 供 `docker build -f deploy/Dockerfile .` / docker compose 使用（M14，2026-12-18 审核）
+# 容器只需要 backend/；其他都不要进构建上下文
+.git
+.github
+docs
+android
+demo
+*.pdf
+*.docx
+*.xlsx
+*.pptx
+*.zip
+__pycache__
+*.pyc
+backend/data
+deploy/data
+.env
+**/.env
+*.sqlite3

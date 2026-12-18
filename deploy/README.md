@@ -11,7 +11,7 @@
 | 场景 | 用哪个 | 说明 |
 |---|---|---|
 | **自己电脑 / 演示机（Windows）** | 仓库根 `run_backend.cmd` | 双击即起，打印局域网 IP |
-| **Linux 服务器 / 比赛机** | `deploy/run_server.sh` | 等价于上面，带环境变量检查 |
+| **Linux 服务器 / 比赛机** | `bash deploy/run_server.sh`（已带可执行位，也可 `./deploy/run_server.sh`） | 等价于上面，检查 Python 3.9+ 并打印局域网 IP |
 | **容器（可选）** | `deploy/docker-compose.yml` | 需要 Docker；**本机无 Docker，未实测** |
 | **开机自启（可选）** | `deploy/studyflow-backend.service`（systemd） | Linux 服务器用 |
 
@@ -32,12 +32,17 @@
 | `DASHSCOPE_API_KEY` | 早期变量名（兼容） | — |
 | `STUDYFLOW_DB` | SQLite 文件路径，默认 `backend/data/kb.sqlite3` | 默认即可 |
 | `STUDYFLOW_OCR_DEBUG` | `1` 时常驻 OCR worker 打调试日志 | 默认不打 |
+| `STUDYFLOW_MAX_BODY` | 请求体上限（字节），默认 `67108864`（64MB） | 默认即可（超过返回 400 `bad_content_length`） |
 
-**三个 Key 一个都不设**也能跑：`/ocr` `/asr` `/formula` `/structure` 都会返回
-`degraded=true` + `reason`，界面照常显示，只是 AI 能力不可用（**这是刻意设计，不是故障**）。
+**三个 Key 一个都不设**也能跑：`/ocr` `/asr` `/formula` 在**没有媒体输入**时各自返回降级
+（`cloud-ocr-stub` / `ASR_POSTPONED` / `formula-no-image`，带 `degraded:true` + `reason`）；
+`/structure` 会本地拼装（`engine=backend-structure`）。带了结构化输入（例如 `/ocr` 传 `text`）
+时 `degraded=false`。总之**不会 500、不会伪造识别**。
 
 `sk-sp-` 开头是 **Token Plan 专属 Key**，只能配专属端点；误配到按量付费端点会 401/403。
-`backend/llm.py` 与 `rag.py` 都会**按 Key 前缀自动选端点**。
+`backend/llm.py` 与 `rag.py` 都会按 Key 前缀自动选端点。
+**两套 Key 同时设置时**：多模态（`/ocr` `/asr` `/formula`）优先用**按量付费端点**
+（视觉/音频模型只在公共端点），`/structure` 的文本模型仍 Token Plan 优先。
 
 ---
 
@@ -60,6 +65,12 @@ python deploy/smoke_test.py --base http://127.0.0.1:8000
 冒烟覆盖：`/health`、`/stats`、`/search`、`/ocr`、`/asr`、`/formula`、
 `/structure`、`/review/ranking`、`/socratic/start`、`/assignment/start`、`/hole_cards`
 —— 并断言**无 Key 时正确降级（不是 500）**。
+
+**真的发媒体**（会调云端、产生费用）要显式给路径：
+
+```bash
+python deploy/smoke_test.py --base http://127.0.0.1:8000 --image 样张.jpg --audio 录音.wav
+```
 
 ---
 
@@ -108,7 +119,9 @@ docker compose -f deploy/docker-compose.yml logs -f
 - 数据卷：`deploy/data`（**首次 `docker compose up` 时自动创建**）→ 容器内 `/app/backend/data`
 - 密钥：`cp deploy/.env.example deploy/.env` 再填（compose 默认读 compose 文件同目录的 `.env`）；
   `.env` 已在 `.gitignore` 里。也可以用 `docker compose --env-file <文件>` 指定。
-- 镜像基于 `python:3.11-slim`，**没有任何 pip 依赖**，启动很快
+- 镜像基于 `python:3.11-slim`，**没有任何 pip 依赖**，启动很快；容器以非 root 用户
+  `studyflow`（uid 10001）运行（数据卷目录需对该 uid 可写）
+- 构建上下文已有根目录 `.dockerignore`（排除 `.git` / `docs` / `android` / 数据卷等）
 
 > 因为 docker 在本机不存在，这一节**没有实测**，标为可选路径；本地优先场景用脚本启动即可。
 
@@ -117,13 +130,16 @@ docker compose -f deploy/docker-compose.yml logs -f
 ## 七、systemd（可选，Linux 服务器）
 
 ```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin studyflow   # unit 里 User=studyflow
+sudo chown -R studyflow:studyflow <仓库>/backend/data
 sudo cp deploy/studyflow-backend.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now studyflow-backend
 sudo systemctl status studyflow-backend
 ```
 
-改端口 / Key：编辑 service 里的 `Environment=` 行，或放一个 `EnvironmentFile`（推荐，别把 Key 写进 unit 文件）。
+unit 里以 `User=studyflow` 运行（非 root）。改端口 / Key：编辑 service 里的 `Environment=` 行，
+或放一个 `EnvironmentFile`（推荐，别把 Key 写进 unit 文件）。
 
 ---
 
@@ -131,6 +147,10 @@ sudo systemctl status studyflow-backend
 
 `deploy/nginx-studyflow.conf` 是给「要 HTTPS / 要换端口」的场景准备的示例。
 **本地优先场景不需要它**（Android 直连局域网即可）。
+
+注意上限要对齐：`client_max_body_size 64m`（大于后端音频 base64 上限 48MB）、
+`proxy_read_timeout 420s`（`/formula` 实测约 23s，且最坏有 3 个模型 × 120s 重试）。
+改了后端 `MAX_AUDIO_B64` / 模型重试策略要同步改这里。
 
 ---
 

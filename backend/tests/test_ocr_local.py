@@ -138,6 +138,13 @@ class TestWorkerStateMachine(unittest.TestCase):
 
 
 class TestOcrLocalWrapper(unittest.TestCase):
+    def setUp(self):
+        # M5（审核）：这些测的是 wrapper 逻辑，不是宿主平台。
+        # ocr_local.available() 在 Linux 上是 False，不打桩的话下面 6 个用例全红。
+        p = mock.patch.object(ocr_local, "available", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_worker_result_is_wrapped(self):
         with mock.patch.object(ocr_local._WORKER, "recognize",
                                return_value={"ok": True, "text": "你好", "lineCount": 1}):

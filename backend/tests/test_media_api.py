@@ -188,7 +188,7 @@ class TestDegradedKeyConsistency(unittest.TestCase):
                 return {"latex": "x", "items": ["x"], "count": 1,
                         "engine": "qwen:fake", "latencyMs": 1}
 
-        with mock.patch.object(media_api.llm, "default_client", lambda: Fake()):
+        with mock.patch.object(media_api.llm, "default_client", lambda *a, **k: Fake()):
             for fn, payload in ((media_api.handle_ocr, {"image": "QUJD"}),
                                 (media_api.handle_asr, {"audio": "QUJD"}),
                                 (media_api.handle_formula, {"image": "QUJD"})):
@@ -211,7 +211,7 @@ class TestDependencyFailuresNever500(unittest.TestCase):
 
     def test_default_client_raises(self):
         from unittest import mock
-        def boom():
+        def boom(*a, **k):
             raise RuntimeError("boom")
         with mock.patch.object(media_api.llm, "default_client", boom):
             for fn, payload in ((media_api.handle_ocr, {"image": "QUJD"}),
@@ -235,7 +235,7 @@ class TestDependencyFailuresNever500(unittest.TestCase):
             def formula_latex(self, *a, **k):
                 raise RuntimeError("x")
 
-        with mock.patch.object(media_api.llm, "default_client", lambda: Raising()):
+        with mock.patch.object(media_api.llm, "default_client", lambda *a, **k: Raising()):
             for fn, payload in ((media_api.handle_ocr, {"image": "QUJD"}),
                                 (media_api.handle_asr, {"audio": "QUJD"}),
                                 (media_api.handle_formula, {"image": "QUJD"})):
@@ -265,7 +265,7 @@ class TestDependencyFailuresNever500(unittest.TestCase):
             def formula_latex(self, *a, **k):
                 return {"latex": None, "items": "not-a-list", "count": "many"}
 
-        with mock.patch.object(media_api.llm, "default_client", lambda: Weird()):
+        with mock.patch.object(media_api.llm, "default_client", lambda *a, **k: Weird()):
             for fn, payload in ((media_api.handle_ocr, {"image": "QUJD"}),
                                 (media_api.handle_asr, {"audio": "QUJD"}),
                                 (media_api.handle_formula, {"image": "QUJD"})):

@@ -5,13 +5,17 @@
 
 默认只做**不发媒体、不花钱**的检查（无图/无音频 → 走降级路径），
 同时验证「无 Key 时正确降级而不是 500」这一契约。
-加 `--deep` 才会真的发图/发音频（会调用云端、产生费用）。
+加 `--image <路径>` / `--audio <路径>` 才会真的发媒体（会调用云端、产生费用）。
+
+M10（2026-12-18 审核）：以前有个 `--deep` 参数只打印一句话，其实什么也不发 —— 已删掉，
+换成真正会发请求的 `--image` / `--audio`。
 
 退出码：0 全通过；1 有失败。
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import sys
 import urllib.error
@@ -120,10 +124,39 @@ def _check_study(base: str, check) -> None:
     check("/review/ranking 200 不 5xx", ok, f"HTTP {s}")
 
 
+def _read_b64(path: str) -> str | None:
+    try:
+        with open(path, "rb") as f:
+            return base64.b64encode(f.read()).decode()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _check_deep_image(base: str, path: str, check) -> None:
+    b64 = _read_b64(path)
+    if b64 is None:
+        check("--image 可读", False, path)
+        return
+    s, b = post(base, "/ocr", {"image": b64, "source": path})
+    ok = s == 200 and b.get("degraded") is False and bool(b.get("text"))
+    check("--image 真 OCR", ok, f"engine={b.get('engine')} chars={len(b.get('text') or '')}")
+
+
+def _check_deep_audio(base: str, path: str, check) -> None:
+    b64 = _read_b64(path)
+    if b64 is None:
+        check("--audio 可读", False, path)
+        return
+    s, b = post(base, "/asr", {"audio": b64, "source": path})
+    ok = s == 200 and b.get("degraded") is False and bool(b.get("text"))
+    check("--audio 真 ASR", ok, f"engine={b.get('engine')} chars={len(b.get('text') or '')}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8000")
-    ap.add_argument("--deep", action="store_true", help="真的发图/音频（会产生云端费用）")
+    ap.add_argument("--image", default="", help="真发一张图做 OCR（会调云端、产生费用）")
+    ap.add_argument("--audio", default="", help="真发一段音频做 ASR（会调云端、产生费用）")
     args = ap.parse_args()
     base = args.base.rstrip("/")
 
@@ -140,10 +173,10 @@ def main():
     _check_core(base, check)
     _check_media(base, check)
     _check_study(base, check)
-
-    if args.deep:
-        print("  [--deep] 需要 --image/--audio，冒烟脚本不内置样本")
-        print("           请用 _audit/e2e_ocr.py 或手工 curl 验证真调用")
+    if args.image:
+        _check_deep_image(base, args.image, check)
+    if args.audio:
+        _check_deep_audio(base, args.audio, check)
 
     print("=" * 78)
     bad = [r for r in results if not r[1]]

@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import os
 import sys
 import unittest
@@ -19,9 +20,22 @@ import uuid
 HERE = os.path.dirname(os.path.abspath(__file__))
 BACKEND = os.path.dirname(HERE)
 sys.path.insert(0, BACKEND)
-os.environ.setdefault(
-    "STUDYFLOW_DB",
-    os.path.join(BACKEND, "data", f"test-study-{os.getpid()}-{uuid.uuid4().hex[:8]}.sqlite3"))
+# M6（审核）：无条件用本次运行独有的库（不再 setdefault——环境里设了 STUDYFLOW_DB
+# 时会写进真实库），并在进程结束时删掉，兑现 README 的「跑完自动删」。
+_STUDY_DB = os.path.join(
+    BACKEND, "data", f"test-study-{os.getpid()}-{uuid.uuid4().hex[:8]}.sqlite3")
+os.environ["STUDYFLOW_DB"] = _STUDY_DB
+
+
+def _cleanup_study_db():
+    for suf in ("", "-wal", "-shm"):
+        try:
+            os.remove(_STUDY_DB + suf)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_study_db)
 
 import assignment  # noqa: E402
 import socratic  # noqa: E402

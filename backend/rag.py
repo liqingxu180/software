@@ -165,7 +165,9 @@ def get_embedder() -> HashingEmbedder | BailianEmbedder:
     注意：Token Plan 专属 Key（sk-sp-）不支持百炼按量付费 embedding 端点，
     即使误填进 STUDYFLOW_BAILIAN_KEY 也不在此处使用，而是优雅降级哈希。
     """
-    key = os.environ.get("STUDYFLOW_BAILIAN_KEY", "")
+    # M2（2026-12-18 审核）：早期变量名 DASHSCOPE_API_KEY 与 llm.py 保持一致地兼容
+    key = (os.environ.get("STUDYFLOW_BAILIAN_KEY", "")
+           or os.environ.get("DASHSCOPE_API_KEY", ""))
     if key and not key.startswith("sk-sp-"):
         return BailianEmbedder(api_key=key)
     return HashingEmbedder(dim=DIM)
@@ -350,7 +352,8 @@ def get_llm() -> BailianLLM | TokenPlanLLM | None:
     - STUDYFLOW_BAILIAN_KEY 其他非空 → BailianLLM（按量付费 dashscope 端点）
     """
     tp_key = os.environ.get(TOKENPLAN_KEY_ENV, "")
-    key = os.environ.get("STUDYFLOW_BAILIAN_KEY", "")
+    key = (os.environ.get("STUDYFLOW_BAILIAN_KEY", "")
+           or os.environ.get("DASHSCOPE_API_KEY", ""))   # M2：兼容早期变量名
     if tp_key or key.startswith("sk-sp-"):
         return TokenPlanLLM()
     if key:

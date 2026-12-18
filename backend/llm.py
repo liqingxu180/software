@@ -53,14 +53,26 @@ FORMULA_TIMEOUT = 120
 LLM_TIMEOUT = 60
 
 
-def _env_key() -> str:
-    """按优先级取 Key，与 rag.py 的 get_llm() 口径一致。
+def _env_key(capability: str = "text") -> str:
+    """按能力取 Key。
 
-    顺序：STUDYFLOW_TOKENPLAN_KEY（sk-sp- 专属）→ STUDYFLOW_BAILIAN_KEY（按量付费）
-          → DASHSCOPE_API_KEY（本项目早期变量名，保留兼容）
+    文本（/structure）：与 rag.py 的 get_llm() 口径一致，Token Plan 优先
+      （顺序：STUDYFLOW_TOKENPLAN_KEY → STUDYFLOW_BAILIAN_KEY → DASHSCOPE_API_KEY）
+    多模态（/ocr /asr /formula）：**视觉/音频模型只保证在按量付费公共端点上**，
+      所以两套 Key 都在时优先 STUDYFLOW_BAILIAN_KEY（非 sk-sp-）；
+      否则退回 Token Plan（专属端点可能没有这些模型，拿不到就降级，不伪造）。
     """
-    for name in ("STUDYFLOW_TOKENPLAN_KEY", "STUDYFLOW_BAILIAN_KEY", "DASHSCOPE_API_KEY"):
-        v = (os.environ.get(name) or "").strip()
+    tp = (os.environ.get("STUDYFLOW_TOKENPLAN_KEY") or "").strip()
+    bl = (os.environ.get("STUDYFLOW_BAILIAN_KEY") or "").strip()
+    legacy = (os.environ.get("DASHSCOPE_API_KEY") or "").strip()
+    if capability == "multimodal":
+        if bl and not bl.startswith("sk-sp-"):
+            return bl
+        for v in (tp, bl, legacy):
+            if v:
+                return v
+        return ""
+    for v in (tp, bl, legacy):
         if v:
             return v
     return ""
@@ -261,7 +273,15 @@ class Qwen:
         except Exception:  # noqa: BLE001
             return None
         if "```" in raw:
-            raw = max(raw.split("```"), key=len).lstrip("latex\n ")
+            # H6（2026-12-18 审核）：lstrip("latex\n ") 是**字符集合**，不是前缀。
+            # 模型回 "```latex\nx = 1\n```" 会被剥成 "= 1"（x 被当成标签字符吃掉）。
+            # 正确做法：只去掉围栏后的**语言标签行**（latex/tex/math），
+            # 绝不能碰公式本身的首字符。
+            block = max(raw.split("```"), key=len)
+            lines = block.splitlines()
+            if lines and lines[0].strip().lower() in ("latex", "tex", "math"):
+                lines = lines[1:]
+            raw = "\n".join(lines).strip("\n")
         # 拆成条目：**不能按行拆** —— 一个 vmatrix 会跨很多行。
         # 规则：累积行，直到「花括号配平 且 \begin/\end 配对 且 不以 \ 续行」才收一条。
         items = []
@@ -337,7 +357,13 @@ class Qwen:
 # ---------------- 工厂 ----------------
 # 必须是**模块级**函数：server.py 的 /ocr、/asr、/formula 都写 `llm.default_client()`。
 # （曾经误放进类里当 staticmethod，三处调用会 AttributeError —— test_llm_endpoints 有回归断言）
-def default_client() -> Qwen:
-    """默认客户端：Key 与端点由环境变量决定（见 _env_key / _env_base）。"""
-    return Qwen()
+def default_client(capability: str = "text") -> Qwen:
+    """默认客户端：Key 与端点由环境变量决定（见 _env_key / _env_base）。
+
+    capability="text"（默认）→ Token Plan 优先；
+    capability="multimodal"（/ocr /asr /formula）→ 两套 Key 都在时优先按量付费端点
+    （视觉/音频模型只在公共端点；见 _env_key 的说明）。
+    """
+    key = _env_key(capability)
+    return Qwen(key=key) if key else Qwen()
 

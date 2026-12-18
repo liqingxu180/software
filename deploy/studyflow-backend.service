@@ -14,6 +14,9 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/studyflow
+# M14（审核）：不要以 root 跑（先创建系统用户：useradd --system studyflow）
+User=studyflow
+Group=studyflow
 Environment=HOST=0.0.0.0
 Environment=PORT=8000
 # 可选：把 Key 放这个文件（推荐），文件里写 STUDYFLOW_BAILIAN_KEY=sk-xxx

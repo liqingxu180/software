@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import os
 import sqlite3
 import sys
@@ -21,8 +22,21 @@ BACKEND = os.path.dirname(HERE)
 sys.path.insert(0, BACKEND)
 _DATA_DIR = os.path.join(BACKEND, "data")
 os.makedirs(_DATA_DIR, exist_ok=True)
-os.environ["STUDYFLOW_DB"] = os.path.join(
+_DOC_DB = os.path.join(
     _DATA_DIR, f"test-doc-{os.getpid()}-{uuid.uuid4().hex[:8]}.sqlite3")
+os.environ["STUDYFLOW_DB"] = _DOC_DB
+# M6（审核）：跑完自动删，兑现 README 的「跑完自动删」
+
+
+def _cleanup_doc_db():
+    for suf in ("", "-wal", "-shm"):
+        try:
+            os.remove(_DOC_DB + suf)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_doc_db)
 
 import store  # noqa: E402
 

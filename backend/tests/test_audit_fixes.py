@@ -1,0 +1,574 @@
+"""2026-12-18 审核报告回归测试（H1–H8 + M 项）
+
+每一类都对应审核报告里的一个编号，复现路径与原报告一致：
+  H1 苏格拉底状态机并发（重复造卡 / 丢答案）
+  H2 /assignment/review 的 aid 必填 + 存在性 + 幂等
+  H3 review 的 qid 外键（不能 500）
+  H4 "false"/"0" 字符串被当 True
+  H5 mode=local 失败不得静默上云
+  H6 公式围栏 lstrip 吃首字符
+  H7 媒体大小守卫覆盖所有字段 + source 不回显 data URI
+  H8 HTTP 解析：坏 Content-Length / 非 UTF-8 / 孤立代理对 / body 上限
+  M1 两套 Key 同时存在：多模态优先按量付费端点
+  M2 rag 也认 DASHSCOPE_API_KEY
+  M7 document 表在 ingest 时被登记（sha256）
+  M8 诊断阶段 hint 不算作答
+  M9 n=0 不吞成 4
+  M11 /stats 的 db 只给文件名
+  M12 异常路径不丢 snake_case 字段
+  M13 text 非字符串不回显
+"""
+from __future__ import annotations
+
+import atexit
+import base64
+import json
+import os
+import socket
+import sys
+import threading
+import unittest
+import uuid
+from http.server import ThreadingHTTPServer
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BACKEND = os.path.dirname(HERE)
+sys.path.insert(0, BACKEND)
+
+_DB = os.path.join(
+    BACKEND, "data", f"test-audit-{os.getpid()}-{uuid.uuid4().hex[:8]}.sqlite3")
+os.environ["STUDYFLOW_DB"] = _DB
+
+
+def _cleanup():
+    for suf in ("", "-wal", "-shm"):
+        try:
+            os.remove(_DB + suf)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup)
+
+import assignment  # noqa: E402
+import llm  # noqa: E402
+import media_api  # noqa: E402
+import ocr_local  # noqa: E402
+import rag  # noqa: E402
+import server  # noqa: E402
+import socratic  # noqa: E402
+import store  # noqa: E402
+import study_api  # noqa: E402
+
+
+def _b64(b: bytes) -> str:
+    return base64.b64encode(b).decode()
+
+
+class _EnvCleanMixin:
+    """清掉 Key 环境变量（带恢复），避免测试间互相影响。"""
+
+    ENVS = ("STUDYFLOW_TOKENPLAN_KEY", "STUDYFLOW_BAILIAN_KEY",
+            "DASHSCOPE_API_KEY", "DASHSCOPE_BASE_URL")
+
+    def setUp(self):
+        self._saved = {k: os.environ.pop(k, None) for k in self.ENVS}
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        for k in self.ENVS:
+            os.environ.pop(k, None)
+        for k, v in self._saved.items():
+            if v is not None:
+                os.environ[k] = v
+
+
+# =========================================================================== #
+# H1：苏格拉底状态机并发
+# =========================================================================== #
+class TestH1SocraticConcurrency(unittest.TestCase):
+    def setUp(self):
+        store.init_db()
+
+    def _reach_threshold(self, course):
+        code, s = study_api.socratic_start(
+            {"course": course, "kp_name": "并发点", "n": 3})
+        sid = s["sid"]
+        for _ in range(3):
+            study_api.socratic_answer({"sid": sid, "correct": True})
+        for _ in range(2):
+            study_api.socratic_answer({"sid": sid, "correct": True})
+        return sid
+
+    def test_concurrent_threshold_creates_one_card(self):
+        course = f"并发阈值-{uuid.uuid4().hex[:6]}"
+        sid = self._reach_threshold(course)
+        before = len(store.list_hole_cards(course=course))
+        results = []
+        ths = [threading.Thread(target=lambda: results.append(
+            study_api.socratic_answer({"sid": sid, "explain": True,
+                                       "variation": True, "pitfall": True})))
+               for _ in range(8)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        after = len(store.list_hole_cards(course=course))
+        self.assertEqual(after - before, 1, f"8 并发阈值应只造 1 张卡，实际 +{after - before}")
+        self.assertTrue(all(c == 200 and r.get("step") == "card" for c, r in results))
+        # 只有 1 个拿到新卡，其余都是幂等短路
+        fresh = [r for c, r in results if not r.get("idempotent")]
+        self.assertEqual(len(fresh), 1)
+
+    def test_concurrent_diagnose_loses_no_answers(self):
+        code, s = study_api.socratic_start({"course": "并发诊断", "kp_name": "点", "n": 3})
+        sid = s["sid"]
+        results = []
+        ths = [threading.Thread(target=lambda: results.append(
+            study_api.socratic_answer({"sid": sid, "correct": True})))
+               for _ in range(5)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        self.assertTrue(all(c == 200 for c, _ in results))
+        ses = store.get_socratic(sid)
+        pl = json.loads(ses["payload"])
+        # 3 次答在诊断（问完 3 题）→ 剩下 2 次进追问
+        self.assertEqual(len(pl["answers"]), 3, "诊断答案丢了")
+        self.assertEqual(len(pl["probes"]), 2, "追问答案丢了")
+        self.assertEqual(len(pl["history"]), 5)
+
+
+# =========================================================================== #
+# H2：review 必须带 aid、且 aid 必须存在
+# =========================================================================== #
+class TestH2ReviewAid(unittest.TestCase):
+    def setUp(self):
+        store.init_db()
+
+    def test_missing_aid_is_400_and_writes_nothing(self):
+        before = len(store.list_mastery_records(include_revoked=True))
+        code, body = study_api.assignment_review(
+            {"why_wrong": "a", "key_point": "b", "similar": "c"})
+        after = len(store.list_mastery_records(include_revoked=True))
+        self.assertEqual(code, 400)
+        self.assertEqual(body.get("error"), "missing_aid")
+        self.assertEqual(after, before)
+
+    def test_unknown_aid_is_404_and_writes_nothing(self):
+        before = len(store.list_mastery_records(include_revoked=True))
+        code, body = study_api.assignment_review(
+            {"aid": "asg_nope", "why_wrong": "a", "key_point": "b", "similar": "c"})
+        after = len(store.list_mastery_records(include_revoked=True))
+        self.assertEqual(code, 404)
+        self.assertEqual(body.get("error"), "assignment_not_found")
+        self.assertEqual(after, before)
+
+    def test_valid_aid_repeat_is_idempotent(self):
+        code, st = study_api.assignment_start({"question": "题", "mode": "A"})
+        aid = st["aid"]
+        payload = {"aid": aid, "why_wrong": "a", "key_point": "b", "similar": "c"}
+        before = len(store.list_mastery_records(include_revoked=True))
+        c1, r1 = study_api.assignment_review(payload)
+        c2, r2 = study_api.assignment_review(payload)
+        after = len(store.list_mastery_records(include_revoked=True))
+        self.assertEqual(c1, 200)
+        self.assertEqual(c2, 200)
+        self.assertEqual(after - before, 1)
+        self.assertEqual(r1["masteryId"], r2["masteryId"])
+        self.assertTrue(r2.get("idempotent"))
+
+
+# =========================================================================== #
+# H3：review 的 qid 外键不能 500
+# =========================================================================== #
+class TestH3QidForeignKey(unittest.TestCase):
+    def setUp(self):
+        store.init_db()
+
+    def test_unknown_qid_does_not_500(self):
+        code, st = study_api.assignment_start({"question": "题", "mode": "A"})
+        aid = st["aid"]
+        try:
+            code, body = study_api.assignment_review(
+                {"aid": aid, "why_wrong": "a", "key_point": "b", "similar": "c",
+                 "qid": "no_such_question"})
+        except Exception as e:  # noqa: BLE001
+            self.fail(f"未知 qid 抛异常: {type(e).__name__}: {e}")
+        self.assertEqual(code, 200)
+        self.assertTrue(body.get("complete"))
+        self.assertIn("masteryId", body)
+
+    def test_existing_qid_is_recorded(self):
+        store.add_knowledge_point("kp_q_probe", "课", "章", "点")
+        store.add_question("q_probe", "kp_q_probe", "题干")
+        code, st = study_api.assignment_start({"question": "题", "mode": "A"})
+        code, body = study_api.assignment_review(
+            {"aid": st["aid"], "why_wrong": "a", "key_point": "b", "similar": "c",
+             "qid": "q_probe", "kp_id": "kp_q_probe"})
+        self.assertEqual(code, 200)
+        rec = [r for r in store.list_mastery_records(include_revoked=True)
+               if r["id"] == body["masteryId"]][0]
+        self.assertEqual(rec["qid"], "q_probe")
+
+
+# =========================================================================== #
+# H4："false"/"0" 字符串不能当 True
+# =========================================================================== #
+class TestH4BoolStrings(unittest.TestCase):
+    def setUp(self):
+        store.init_db()
+
+    def test_correct_string_false_is_false(self):
+        code, s = study_api.socratic_start({"kp_name": "布尔点", "n": 3})
+        sid = s["sid"]
+        for _ in range(3):
+            code, r = study_api.socratic_answer({"sid": sid, "correct": "false"})
+        self.assertEqual(r["step"], "scaffold", "字符串 false 被算成答对了")
+        ses = store.get_socratic(sid)
+        self.assertEqual(json.loads(ses["payload"])["diagnosis"]["ratio"], 0.0)
+
+    def test_threshold_string_false_not_passed(self):
+        code, s = study_api.socratic_start({"kp_name": "布尔点", "n": 3})
+        sid = s["sid"]
+        study_api.socratic_answer({"sid": sid, "action": "skip"})
+        code, r = study_api.socratic_answer(
+            {"sid": sid, "explain": "false", "variation": "false", "pitfall": "false"})
+        self.assertEqual(r["step"], "threshold")
+        self.assertEqual(sorted(r.get("missing") or []), ["explain", "pitfall", "variation"])
+
+    def test_diagnosis_triggered_string_false_not_unlock(self):
+        for v in ("false", "0", 0, None):
+            code, r = study_api.assignment_start(
+                {"question": "题", "mode": "D", "diagnosis_triggered": v})
+            self.assertEqual(r["mode"], "A", f"diagnosis_triggered={v!r} 不该解锁 D")
+            self.assertFalse(r["dUnlock"]["unlocked"])
+        code, r = study_api.assignment_start(
+            {"question": "题", "mode": "D", "diagnosis_triggered": True})
+        self.assertEqual(r["mode"], "D")
+
+    def test_as_bool_table(self):
+        for v in ("false", "0", "否", "", None, [], {}):
+            self.assertFalse(socratic.as_bool(v), f"{v!r} 应为 False")
+        for v in (True, 1, "true", "1", "对"):
+            self.assertTrue(socratic.as_bool(v), f"{v!r} 应为 True")
+
+
+# =========================================================================== #
+# H5：mode=local 失败不得静默上云
+# =========================================================================== #
+class TestH5LocalPrivacy(unittest.TestCase):
+    def test_local_fail_does_not_call_cloud(self):
+        with mock.patch.object(media_api.ocr_local, "ocr_local", return_value=None), \
+                mock.patch.object(media_api.ocr_local, "available", return_value=True), \
+                mock.patch.object(media_api.llm, "default_client") as dc:
+            code, body = media_api.handle_ocr(
+                {"image": _b64(b"fake"), "mode": "local"})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["degraded"])
+        self.assertEqual(body["reason"], "LOCAL_OCR_FAILED")
+        self.assertIs(body["uploaded_to_cloud"], False)
+        dc.assert_not_called()
+
+    def test_local_unavailable_reason(self):
+        with mock.patch.object(media_api.ocr_local, "ocr_local", return_value=None), \
+                mock.patch.object(media_api.ocr_local, "available", return_value=False), \
+                mock.patch.object(media_api.llm, "default_client") as dc:
+            code, body = media_api.handle_ocr(
+                {"image": _b64(b"fake"), "mode": "local"})
+        self.assertEqual(body["reason"], "LOCAL_UNAVAILABLE")
+        dc.assert_not_called()
+
+    def test_explicit_cloud_fallback_is_marked(self):
+        class Fake:
+            def ocr_image(self, *a, **k):
+                return {"text": "云端结果", "confidence": 0.9, "engine": "qwen:fake"}
+
+        with mock.patch.object(media_api.ocr_local, "ocr_local", return_value=None), \
+                mock.patch.object(media_api.llm, "default_client",
+                                  lambda *a, **k: Fake()):
+            code, body = media_api.handle_ocr(
+                {"image": _b64(b"fake"), "mode": "local", "allow_cloud_fallback": True})
+        self.assertEqual(code, 200)
+        self.assertFalse(body["degraded"])
+        self.assertIs(body["uploaded_to_cloud"], True)
+        self.assertEqual(body["fallback_from"], "local")
+
+
+# =========================================================================== #
+# H6：公式围栏不得吃首字符
+# =========================================================================== #
+class TestH6FormulaFence(unittest.TestCase):
+    @staticmethod
+    def _content(txt):
+        return {"choices": [{"message": {"content": txt}}]}
+
+    def _run(self, content):
+        q = llm.Qwen(key="sk-payg")
+        with mock.patch.object(llm.Qwen, "_vision_call",
+                               return_value=(self._content(content), 3.0, "qwen3-vl-plus")):
+            return q.formula_latex(b"img")
+
+    def test_latex_fence_keeps_first_char(self):
+        r = self._run("```latex\nx = 1\n```")
+        self.assertEqual(r["latex"].strip(), "x = 1")
+
+    def test_bare_fence_keeps_first_char(self):
+        r = self._run("```\na + b = c\n```")
+        self.assertEqual(r["latex"].strip(), "a + b = c")
+
+    def test_tex_fence(self):
+        r = self._run("```tex\nt = 2\n```")
+        self.assertEqual(r["latex"].strip(), "t = 2")
+
+    def test_no_fence(self):
+        r = self._run("x = 1")
+        self.assertEqual(r["latex"].strip(), "x = 1")
+
+    def test_items_keep_first_char(self):
+        r = self._run("```latex\nx = 1\n```")
+        self.assertEqual(r["items"][0].strip(), "x = 1")
+
+
+# =========================================================================== #
+# H7：媒体大小守卫覆盖所有字段 + source 不回声 data URI
+# =========================================================================== #
+class TestH7MediaGuards(unittest.TestCase):
+    def setUp(self):
+        self.big_img = "A" * (media_api.MAX_IMAGE_B64 + 10)
+        self.big_audio = "A" * (media_api.MAX_AUDIO_B64 + 10)
+
+    def test_image_ref_variants_all_guarded(self):
+        for key in ("image", "imageRef", "image_ref"):
+            code, body = media_api.handle_ocr({key: self.big_img})
+            self.assertEqual(body.get("reason"), "IMAGE_TOO_LARGE", f"{key} 绕过了守卫")
+        code, body = media_api.handle_ocr({"ref": "data:image/png;base64," + self.big_img})
+        self.assertEqual(body.get("reason"), "IMAGE_TOO_LARGE")
+
+    def test_formula_guarded(self):
+        code, body = media_api.handle_formula({"imageRef": self.big_img})
+        self.assertEqual(body.get("reason"), "IMAGE_TOO_LARGE")
+
+    def test_audio_variants_all_guarded(self):
+        for key in ("audio", "audio_data", "audio_ref", "audioRef"):
+            code, body = media_api.handle_asr({key: self.big_audio})
+            self.assertEqual(body.get("reason"), "AUDIO_TOO_LARGE", f"{key} 绕过了守卫")
+
+    def test_source_does_not_echo_data_uri(self):
+        code, body = media_api.handle_ocr(
+            {"imageRef": "data:image/png;base64," + "A" * 200})
+        self.assertLessEqual(len(body.get("source") or ""), media_api.MAX_SOURCE_LEN)
+        self.assertEqual(body.get("source"), "")
+
+    def test_source_echo_short_ref_still_works(self):
+        code, body = media_api.handle_ocr({"image_ref": "content://media/1"})
+        self.assertEqual(body.get("source"), "content://media/1")
+
+
+# =========================================================================== #
+# H8：HTTP 解析层（真起 server 发原始字节）
+# =========================================================================== #
+class _QuietHandler(server.Handler):
+    def log_message(self, fmt, *args):
+        pass
+
+
+class TestH8HttpParsing(unittest.TestCase):
+    def setUp(self):
+        store.init_db()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _QuietHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+
+    def _raw(self, payload: bytes):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(payload)
+            data = b""
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        status = int(head.split(b" ")[1])
+        try:
+            obj = json.loads(body)
+        except Exception:  # noqa: BLE001
+            obj = {}
+        return status, obj
+
+    def _req(self, body: bytes, content_length):
+        head = (
+            "POST /socratic/start HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {content_length}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode()
+        return head + body
+
+    def test_bad_content_length_400(self):
+        code, obj = self._raw(self._req(b"{}", "abc"))
+        self.assertEqual(code, 400, f"坏 Content-Length 实际 {code}: {obj}")
+
+    def test_invalid_utf8_400(self):
+        body = b"\xff\xff"
+        code, obj = self._raw(self._req(body, len(body)))
+        self.assertEqual(code, 400, f"非法 UTF-8 实际 {code}: {obj}")
+
+    def test_lone_surrogate_400(self):
+        body = b'{"kp_name":"\\ud800"}'
+        code, obj = self._raw(self._req(body, len(body)))
+        self.assertEqual(code, 400, f"孤立代理对实际 {code}: {obj}")
+        self.assertEqual(obj.get("error"), "invalid_unicode")
+
+    def test_negative_content_length_400(self):
+        code, obj = self._raw(self._req(b"{}", -1))
+        self.assertEqual(code, 400)
+
+    def test_body_over_limit_400(self):
+        body = b'{"kp_name":"' + b"A" * 2000 + b'"}'
+        with mock.patch.object(server.Handler, "MAX_BODY", 1000):
+            code, obj = self._raw(self._req(body, len(body)))
+        self.assertEqual(code, 400)
+        self.assertEqual(obj.get("error"), "bad_content_length")
+
+    def test_normal_request_still_works(self):
+        body = json.dumps({"kp_name": "HTTP 正常"}).encode("utf-8")
+        code, obj = self._raw(self._req(body, len(body)))
+        self.assertEqual(code, 200)
+        self.assertEqual(obj.get("step"), "diagnose")
+
+
+# =========================================================================== #
+# M 项
+# =========================================================================== #
+class TestM1KeyPreference(_EnvCleanMixin, unittest.TestCase):
+    def test_multimodal_prefers_payg_when_both_keys(self):
+        os.environ["STUDYFLOW_TOKENPLAN_KEY"] = "sk-sp-abc"
+        os.environ["STUDYFLOW_BAILIAN_KEY"] = "sk-payg"
+        self.assertEqual(llm.default_client("multimodal").key, "sk-payg")
+        self.assertEqual(llm.default_client("multimodal").base, llm.DEFAULT_BASE)
+        self.assertEqual(llm.default_client("multimodal").asr_model, llm.DEFAULT_ASR_MODEL)
+        # 文本仍 Token Plan 优先
+        self.assertEqual(llm.default_client("text").key, "sk-sp-abc")
+
+    def test_multimodal_falls_back_to_tokenplan_when_only_it(self):
+        os.environ["STUDYFLOW_TOKENPLAN_KEY"] = "sk-sp-abc"
+        self.assertEqual(llm.default_client("multimodal").key, "sk-sp-abc")
+
+
+class TestM2DashscopeLegacy(_EnvCleanMixin, unittest.TestCase):
+    def test_rag_llm_reads_legacy_key(self):
+        os.environ["DASHSCOPE_API_KEY"] = "sk-legacy"
+        self.assertIsNotNone(rag.get_llm())
+
+    def test_rag_embedder_reads_legacy_key(self):
+        os.environ["DASHSCOPE_API_KEY"] = "sk-legacy"
+        self.assertEqual(type(rag.get_embedder()).__name__, "BailianEmbedder")
+
+    def test_llm_reads_legacy_key(self):
+        os.environ["DASHSCOPE_API_KEY"] = "sk-legacy"
+        self.assertTrue(llm.default_client().available)
+
+
+class TestM7DocumentWiring(unittest.TestCase):
+    def test_ingest_registers_document_with_sha(self):
+        store.init_db()
+        doc_id = "doc_wire_" + uuid.uuid4().hex[:6]
+        store.ingest_document(doc_id, "第一段。\n\n第二段。", course="接线课", chapter="第1章")
+        d = store.get_document(doc_id)
+        self.assertIsNotNone(d)
+        self.assertEqual(len(d["sha256"]), 64)
+        self.assertGreater(d["bytes"], 0)
+        self.assertEqual(d["course"], "接线课")
+
+
+class TestM8HintNotAnswer(unittest.TestCase):
+    def setUp(self):
+        store.init_db()
+
+    def test_diagnose_hint_does_not_count(self):
+        code, s = study_api.socratic_start({"kp_name": "提示点", "n": 3})
+        sid = s["sid"]
+        for _ in range(2):
+            code, r = study_api.socratic_answer({"sid": sid, "action": "hint"})
+            self.assertEqual(r["step"], "diagnose")
+            self.assertEqual(r["asked"], 0)
+        code, r = study_api.socratic_answer({"sid": sid, "correct": True})
+        self.assertEqual(r["asked"], 1)
+
+    def test_probe_hint_does_not_count(self):
+        code, s = study_api.socratic_start({"kp_name": "提示点", "n": 3})
+        sid = s["sid"]
+        for _ in range(3):
+            study_api.socratic_answer({"sid": sid, "correct": True})
+        code, r = study_api.socratic_answer({"sid": sid, "action": "hint"})
+        self.assertEqual(r["step"], "probe")
+        self.assertEqual(r["probeCount"], 0)
+
+
+class TestM9NZero(unittest.TestCase):
+    def setUp(self):
+        store.init_db()
+
+    def test_n_clamp_consistent(self):
+        for n, expect in ((0, 3), ("0", 3), (None, 4), (99, 5), ("abc", 4)):
+            code, r = study_api.socratic_start({"kp_name": "n 点", "n": n})
+            self.assertEqual(len(r["questions"]), expect, f"n={n!r}")
+
+
+class TestM11StatsPath(unittest.TestCase):
+    def test_db_is_basename(self):
+        store.init_db()
+        self.assertEqual(store.stats()["db"], os.path.basename(os.environ["STUDYFLOW_DB"]))
+
+
+class TestM12ExceptionFields(unittest.TestCase):
+    def test_ocr_exception_keeps_snake_case_fields(self):
+        with mock.patch.object(media_api.ocr_local, "ocr_local",
+                               side_effect=RuntimeError("boom")):
+            code, body = media_api.handle_ocr(
+                {"image": _b64(b"x"), "mode": "local", "image_ref": "content://x",
+                 "fallback_conf": 0.9})
+        self.assertEqual(body.get("source"), "content://x")
+        self.assertEqual(body.get("confidence"), 0.9)
+
+    def test_asr_exception_keeps_fields(self):
+        with mock.patch.object(media_api.llm, "default_client",
+                               side_effect=RuntimeError("boom")):
+            code, body = media_api.handle_asr(
+                {"audio": _b64(b"x") + "A" * 10, "audio_ref": "content://a",
+                 "fallback_conf": 0.8})
+        self.assertEqual(body.get("source"), "content://a")
+        self.assertEqual(body.get("confidence"), 0.8)
+
+    def test_formula_exception_keeps_source(self):
+        with mock.patch.object(media_api.llm, "default_client",
+                               side_effect=RuntimeError("boom")):
+            code, body = media_api.handle_formula(
+                {"image": _b64(b"x"), "image_ref": "content://f"})
+        self.assertEqual(body.get("source"), "content://f")
+
+
+class TestM13TextTypes(unittest.TestCase):
+    def test_ocr_non_string_text_not_echoed(self):
+        code, body = media_api.handle_ocr({"text": {"a": 1}})
+        self.assertEqual(body.get("text"), "")
+        self.assertTrue(body.get("degraded"))
+
+    def test_asr_non_string_text_not_echoed(self):
+        code, body = media_api.handle_asr({"text": [1, 2]})
+        self.assertEqual(body.get("text"), "")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

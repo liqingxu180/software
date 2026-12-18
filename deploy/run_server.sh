@@ -20,6 +20,11 @@ if [ -z "$PY" ]; then
   echo "[ERROR] 找不到 python3/python（需要 Python 3.9+）" >&2
   exit 1
 fi
+# M3（审核）：光有 python 不够，版本也要 ≥3.9
+if ! "$PY" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
+  echo "[ERROR] $PY 版本过低，需要 Python 3.9+" >&2
+  exit 1
+fi
 
 echo "============================================================"
 echo " StudyFlow backend starting ..."
@@ -41,7 +46,7 @@ echo "   Key check :"
 [ -n "${STUDYFLOW_BAILIAN_KEY:-}" ] && echo "      STUDYFLOW_BAILIAN_KEY is set"
 [ -n "${DASHSCOPE_API_KEY:-}" ] && echo "      DASHSCOPE_API_KEY is set"
 if [ -z "${STUDYFLOW_TOKENPLAN_KEY:-}${STUDYFLOW_BAILIAN_KEY:-}${DASHSCOPE_API_KEY:-}" ]; then
-  echo "      NO KEY - degraded mode: /structure /ocr /asr /formula return degraded"
+  echo "      NO KEY - local/degraded mode (no cloud AI; never 500, never fake recognition)"
 fi
 echo "   Press Ctrl+C to stop."
 echo "============================================================"
