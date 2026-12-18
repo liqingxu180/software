@@ -132,6 +132,9 @@ def _handle_ocr_body(data: dict):
                    data.get("fallback_conf", 0.5))))
     src = (data.get("imageRef") or data.get("ref")
            or data.get("image_ref") or "")
+    if not isinstance(src, str):
+        src = ""          # 非字符串（dict/list/int）不当作来源，也避免 JSON 里出现对象
+
     if isinstance(data.get("image"), str) and len(data["image"]) > MAX_IMAGE_B64:
         return 200, {"text": text, "confidence": conf, "source": src,
                      "engine": "ocr-too-large", "latencyMs": 0,
@@ -162,6 +165,8 @@ def _handle_asr_body(data: dict):
                    data.get("fallback_conf", 0.5))))
     src = (data.get("audioRef") or data.get("ref")
            or data.get("audio_ref") or data.get("image_ref") or "")
+    if not isinstance(src, str):
+        src = ""
     if isinstance(data.get("audio"), str) and len(data["audio"]) > MAX_AUDIO_B64:
         return 200, {"text": text, "confidence": conf, "source": src,
                      "engine": "asr-too-large", "latencyMs": 0,
@@ -180,6 +185,9 @@ def _handle_formula_body(data: dict):
     """POST /formula。公式 → LaTeX（专用 prompt，与 /ocr 不同）。"""
     src = (data.get("imageRef") or data.get("ref")
            or data.get("image_ref") or "")
+    if not isinstance(src, str):
+        src = ""          # 非字符串（dict/list/int）不当作来源，也避免 JSON 里出现对象
+
     if isinstance(data.get("image"), str) and len(data["image"]) > MAX_IMAGE_B64:
         return 200, {"latex": "", "items": [], "count": 0, "source": src,
                      "engine": "formula-too-large", "latencyMs": 0,
