@@ -808,8 +808,8 @@ def add_mastery(kp_id: str, correct: bool, score: float = 0.0, stuck_sec: int = 
         conn.execute(
             """INSERT INTO mastery_record
                (id,kp_id,qid,correct,score,stuck_sec,note,wrong_answer,error_type,difficulty,
-                first_cause,review_count,mastery_status,reason,revoked)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                first_cause,review_count,mastery_status,reason,revoked,created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now','localtime'))""",
             (rid, kp_id or None, qid or None, 1 if correct else 0, score, stuck_sec, note,
              kw.get("wrong_answer", ""), kw.get("error_type", ""), kw.get("difficulty", ""),
              kw.get("first_cause", ""), int(kw.get("review_count", 0)), kw.get("mastery_status", "未掌握"),
@@ -1235,8 +1235,8 @@ def record_assignment_review(aid: str, *, kp_id: str = "", qid: str = "", note: 
             conn.execute(
                 """INSERT INTO mastery_record
                    (id,kp_id,qid,correct,score,stuck_sec,note,wrong_answer,error_type,difficulty,
-                    first_cause,review_count,mastery_status,reason,revoked)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    first_cause,review_count,mastery_status,reason,revoked,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now','localtime'))""",
                 (rid, kp_id or None, qid or None, 0, 0.0, 0, note or "", wrong_answer or "",
                  error_type or "", "", first_cause or "", 0, "未掌握",
                  "D 模式强制复盘闭环", 0))

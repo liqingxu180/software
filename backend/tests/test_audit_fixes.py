@@ -860,9 +860,12 @@ class TestRound29Fixes(unittest.TestCase):
             for c in ("difficulty", "correct", "score", "stuck_sec", "note", "created_at"):
                 self.assertIn(c, cols, f"旧库迁移仍缺列 {c}")
             # 迁移后这些操作必须不再报 no such column
-            store.add_mastery("", False, note="迁移后写入")
+            rid = store.add_mastery("", False, note="迁移后写入")
             self.assertIsInstance(store.list_mastery_records(), list)
             self.assertIsInstance(store.mastery_stats(), dict)
+            # 迁移库上新建记录也必须有 created_at（列默认值是 ''，INSERT 必须显式写时间）
+            self.assertTrue(store.get_mastery_record(rid).get("created_at"),
+                            "迁移库上新插入的 mastery_record.created_at 为空")
         finally:
             for suf in ("", "-wal", "-shm"):
                 try:
@@ -931,6 +934,119 @@ class TestRound29Fixes(unittest.TestCase):
             self.assertEqual(status, 200, f"HEAD /health → {status}")
             self.assertEqual(body, b"", "HEAD 不应返回 body")
             self.assertIn(b"Content-Length:", head)
+        finally:
+            self._stop()
+
+
+class TestRound30StaticReview(unittest.TestCase):
+    """第 30 轮（阻塞式子代理静态审查）7 条回归。"""
+
+    def setUp(self):
+        store.init_db()
+
+    def _start(self):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _QuietHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def _stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+
+    def _call(self, method, path, body=None):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            c.request(method, path, body=json.dumps(body if body is not None else {}).encode(),
+                      headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            raw = r.read()
+            try:
+                return r.status, json.loads(raw or b"{}")
+            except Exception:  # noqa: BLE001
+                return r.status, {}
+        finally:
+            c.close()
+
+    def test_migrated_insert_has_created_at(self):
+        # 迁移库里新插入的 mastery_record 必须带创建时间（否则 ORDER BY/最新快照失效）
+        rid = store.add_mastery("", False, note="x")
+        rec = store.get_mastery_record(rid)
+        self.assertTrue(rec.get("created_at"), f"created_at 为空: {rec}")
+
+    def test_due_at_null_still_accepted(self):
+        self._start()
+        try:
+            code, res = self._call("POST", "/review/register",
+                                   {"card_id": "c_r30", "due_at": None})
+            self.assertEqual(code, 201, f"{code} {res}")
+        finally:
+            self._stop()
+
+    def test_correct_accepts_0_1_but_not_other_ints(self):
+        self._start()
+        try:
+            code, _ = self._call("POST", "/mastery_records", {"correct": 1, "note": "a"})
+            self.assertEqual(code, 201)
+            code, _ = self._call("POST", "/mastery_records", {"correct": 0, "note": "b"})
+            self.assertEqual(code, 201)
+            code, res = self._call("POST", "/mastery_records", {"correct": 2})
+            self.assertEqual(code, 400)
+            self.assertEqual(res.get("error"), "bad_field_type")
+        finally:
+            self._stop()
+
+    def test_patch_empty_or_nonstring_fk(self):
+        store.add_knowledge_point("kp_r30", "课", "章", "点")
+        rid = store.add_mastery("kp_r30", False, note="x")
+        self._start()
+        try:
+            code, res = self._call("PATCH", f"/mastery_records/{rid}", {"kp_id": ""})
+            self.assertEqual(code, 200, f"{code} {res}")
+            self.assertIsNone(store.get_mastery_record(rid).get("kp_id"))
+            code, res = self._call("PATCH", f"/mastery_records/{rid}", {"kp_id": 5})
+            self.assertEqual(code, 400)
+            self.assertEqual(res.get("error"), "unknown_ref")
+        finally:
+            self._stop()
+
+    def test_card_id_error_not_bad_limit(self):
+        self._start()
+        try:
+            code, res = self._call("GET", "/review/shadow?limit=5&card_id=%20")
+            self.assertEqual(code, 400)
+            self.assertEqual(res.get("error"), "bad_scheduler_query",
+                             f"card_id 错误被报成 {res.get('error')}")
+        finally:
+            self._stop()
+
+    def test_huge_int_and_bool_for_numeric(self):
+        self._start()
+        try:
+            code, res = self._call("POST", "/mastery_records",
+                                   {"stuck_sec": 9223372036854775808})
+            self.assertEqual(code, 400)
+            self.assertEqual(res.get("error"), "bad_field_type")
+            code, res = self._call("POST", "/mastery_records", {"score": True})
+            self.assertEqual(code, 400)
+            code, res = self._call("POST", "/knowledge_point_relations",
+                                   {"src_kp_id": "a", "dst_kp_id": "b",
+                                    "edge_type": "related", "weight": 10 ** 400})
+            self.assertEqual(code, 400)
+            self.assertEqual(res.get("error"), "bad_field_type")
+        finally:
+            self._stop()
+
+    def test_photo_associate_limit_guarded(self):
+        self._start()
+        try:
+            for bad in ("abc", -1, 10 ** 12, None):
+                code, res = self._call("POST", "/photo_associate",
+                                       {"text": "虚静", "limit": bad})
+                self.assertEqual(code, 200, f"limit={bad!r} → {code} {res}")
+                self.assertEqual(res.get("source"), "local-knowledge-points-only")
         finally:
             self._stop()
 

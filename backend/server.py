@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -393,15 +394,24 @@ _POST_FIELD_TYPES = {
         "source": "str", "course_id": "str", "weight": "num",
     },
     "/photo_associate": {"text": "str"},
-    "/review/register": {"card_id": "str", "due_at": "str"},
+    # 第 30 轮：due_at 传 null 原本是合法的「现在」语义（scheduler._as_utc(None)），
+    # 不能走 str 分支被归一成 ""（会变成 ValueError）；用可空串 strn。
+    "/review/register": {"card_id": "str", "due_at": "strn"},
     "/review/mode": {"engine": "str", "reason": "str"},
-    "/scheduler/register": {"card_id": "str", "due_at": "str"},
+    "/scheduler/register": {"card_id": "str", "due_at": "strn"},
     "/scheduler/engine": {"engine": "str"},
 }
 
 
 def _post_type_error(path: str, data: dict):
-    """返回类型错误描述或 None；str 字段的 None 会被原地归一成 \"\"。"""
+    """返回类型错误描述或 None。
+
+    第 30 轮（静态审查回归）收紧：
+    · str 字段的 None 归一成 ""（knowledge_point 的 course/chapter/name NOT NULL）；
+    · strn = 可空串：None 保留（due_at:null 是合法「现在」）；
+    · bool：接受 bool 或 0/1（契约里 correct 就是 int 1/0）；
+    · num/int：拒绝 bool；int 限 SQLite 64 位范围；num 必须是有限数（防 float() 溢出/NaN → 500）
+    """
     spec = _POST_FIELD_TYPES.get(path)
     if not spec:
         return None
@@ -414,15 +424,29 @@ def _post_type_error(path: str, data: dict):
                 data[k] = ""
             elif not isinstance(v, str):
                 return f"{k} should be a string"
+        elif kind == "strn":
+            if v is not None and not isinstance(v, str):
+                return f"{k} should be a string or null"
         elif kind == "bool":
-            if v is not None and not isinstance(v, bool):
-                return f"{k} should be a boolean"
+            if v is not None and not (
+                    isinstance(v, bool) or (isinstance(v, int) and v in (0, 1))):
+                return f"{k} should be a boolean (or 0/1)"
         elif kind == "num":
-            if v is not None and not isinstance(v, (int, float)):
-                return f"{k} should be a number"
+            if v is not None:
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    return f"{k} should be a number"
+                try:
+                    fv = float(v)
+                except OverflowError:
+                    return f"{k} is too large"
+                if not math.isfinite(fv):
+                    return f"{k} must be finite"
         elif kind == "int":
-            if v is not None and not isinstance(v, int):
-                return f"{k} should be an integer"
+            if v is not None:
+                if isinstance(v, bool) or not isinstance(v, int):
+                    return f"{k} should be an integer"
+                if abs(v) > 2 ** 63 - 1:
+                    return f"{k} is out of range"
     return None
 
 
@@ -661,6 +685,10 @@ class Handler(BaseHTTPRequestHandler):
                 card_id = (q.get("card_id") or [None])[0]
                 try:
                     limit = _query_limit(q, 100)
+                except ValueError as exc:
+                    self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
+                try:
                     if p == "/scheduler/shadow":
                         rows, key = scheduler.list_shadow_logs(card_id, limit=limit), "logs"
                     elif p == "/scheduler/history":
@@ -668,7 +696,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         rows, key = scheduler.list_config_history(limit=limit), "history"
                 except ValueError as exc:
-                    self._error(400, "bad_limit", str(exc), "REQUEST")
+                    # 第 30 轮：card_id 非法等 scheduler 侧 ValueError 不能报成 bad_limit
+                    self._error(400, "bad_scheduler_query", str(exc), "REQUEST")
                     return
                 self._send(200, {key: rows, "count": len(rows), "degraded": False})
                 return
@@ -714,9 +743,14 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/review/shadow":
                 card_id = (q.get("card_id") or [None])[0]
                 try:
-                    logs = scheduler.list_shadow_logs(card_id, limit=_query_limit(q, 100))
+                    limit = _query_limit(q, 100)
                 except ValueError as exc:
                     self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
+                try:
+                    logs = scheduler.list_shadow_logs(card_id, limit=limit)
+                except ValueError as exc:
+                    self._error(400, "bad_scheduler_query", str(exc), "REQUEST")
                     return
                 self._send(200, {"logs": logs, "count": len(logs)})
                 return
@@ -726,9 +760,14 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/review/history":
                 card_id = (q.get("card_id") or [None])[0]
                 try:
-                    events = scheduler.list_review_history(card_id, limit=_query_limit(q, 100))
+                    limit = _query_limit(q, 100)
                 except ValueError as exc:
                     self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
+                try:
+                    events = scheduler.list_review_history(card_id, limit=limit)
+                except ValueError as exc:
+                    self._error(400, "bad_scheduler_query", str(exc), "REQUEST")
                     return
                 self._send(200, {"events": events, "count": len(events)})
                 return
@@ -809,7 +848,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/photo_associate":
                 text = data.get("text") or ""
-                candidates = store.photo_candidates(text, limit=int(data.get("limit", 5)))
+                # 第 30 轮（静态审查）：limit 非法/负数/超大 → 500 或 LIMIT -1（全表）
+                try:
+                    _limit = int(data.get("limit", 5) or 5)
+                except (TypeError, ValueError):
+                    _limit = 5
+                _limit = max(1, min(50, _limit))
+                candidates = store.photo_candidates(text, limit=_limit)
                 self._send(200, {
                     "candidates": candidates, "needs_confirm": True,
                     "source": "local-knowledge-points-only", "degraded": False,
@@ -1082,6 +1127,18 @@ class Handler(BaseHTTPRequestHandler):
         if method == "PATCH" and "revoked" in updates:
             updates["revoked"] = 1 if updates["revoked"] else 0
         if method != "DELETE":
+            # 第 30 轮（静态审查）：PATCH kp_id/qid 传 "" 或非字符串会绕过 _ref_error，
+            # 空串写入 FK 列在新库会 IntegrityError → 500。空串/NULL 归一成 None（清空外键），
+            # 非字符串 → 400。
+            for _k in ("kp_id", "qid"):
+                if _k in updates:
+                    _v = updates[_k]
+                    if _v in ("", None):
+                        updates[_k] = None
+                    elif not isinstance(_v, str):
+                        self._error(400, "unknown_ref",
+                                    f"{_k} must be a string or null", "REQUEST")
+                        return
             # 第 22 轮：PUT/PATCH 改 kp_id/qid 时同样校验外键，避免 IntegrityError → 500
             _ref = _ref_error(updates)
             if _ref:
