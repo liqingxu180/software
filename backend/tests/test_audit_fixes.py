@@ -830,5 +830,110 @@ class TestM13TextTypes(unittest.TestCase):
         self.assertEqual(body.get("text"), "")
 
 
+class TestRound29Fixes(unittest.TestCase):
+    """第 29 轮（子代理审计发现）：别名漏包装 / 旧库迁移缺列 / 超大 limit / HEAD 501。"""
+
+    def setUp(self):
+        store.init_db()
+
+    def test_alias_is_wrapped(self):
+        self.assertTrue(hasattr(store.add_mastery, "__wrapped__"))
+        self.assertIs(store.add_mastery_record, store.add_mastery,
+                      "add_mastery_record 别名应指向已包装的 add_mastery")
+
+    def test_old_mastery_table_migrations(self):
+        import sqlite3
+        old = os.path.join(BACKEND, "data", f"test-mig-{uuid.uuid4().hex[:8]}.sqlite3")
+        con = sqlite3.connect(old)
+        con.execute("CREATE TABLE mastery_record (id TEXT PRIMARY KEY, kp_id TEXT, qid TEXT,"
+                    " wrong_answer TEXT, error_type TEXT, review_count INTEGER,"
+                    " mastery_status TEXT, reason TEXT, revoked INTEGER)")
+        con.commit()
+        con.close()
+        saved = os.environ.get("STUDYFLOW_DB")
+        os.environ["STUDYFLOW_DB"] = old
+        try:
+            store.init_db()
+            conn = sqlite3.connect(old)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(mastery_record)")}
+            conn.close()
+            for c in ("difficulty", "correct", "score", "stuck_sec", "note", "created_at"):
+                self.assertIn(c, cols, f"旧库迁移仍缺列 {c}")
+            # 迁移后这些操作必须不再报 no such column
+            store.add_mastery("", False, note="迁移后写入")
+            self.assertIsInstance(store.list_mastery_records(), list)
+            self.assertIsInstance(store.mastery_stats(), dict)
+        finally:
+            for suf in ("", "-wal", "-shm"):
+                try:
+                    os.remove(old + suf)
+                except OSError:
+                    pass
+            if saved is None:
+                os.environ.pop("STUDYFLOW_DB", None)
+            else:
+                os.environ["STUDYFLOW_DB"] = saved
+
+    # ---- HTTP 层 ----
+    def _start(self):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _QuietHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def _stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+
+    def _get(self, path):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            c.request("GET", path)
+            r = c.getresponse()
+            return r.status, r.read()
+        finally:
+            c.close()
+
+    def test_big_limit_returns_400_not_500(self):
+        self._start()
+        try:
+            for path in ("/review/logs?limit=9223372036854775808",
+                         "/review/shadow?limit=9223372036854775808",
+                         "/review/history?limit=9223372036854775808",
+                         "/review/config/history?limit=9223372036854775808",
+                         "/scheduler/history?limit=9223372036854775808",
+                         "/scheduler/config_history?limit=9223372036854775808",
+                         "/review/logs?limit=0", "/review/logs?limit=1001",
+                         "/review/logs?limit=abc"):
+                code, raw = self._get(path)
+                self.assertEqual(code, 400, f"{path} → {code}")
+            code, _ = self._get("/review/logs?limit=5")
+            self.assertEqual(code, 200)
+        finally:
+            self._stop()
+
+    def test_head_supported_without_body(self):
+        import socket
+        self._start()
+        try:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall(b"HEAD /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                data = b""
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            status = int(head.split(b" ")[1])
+            self.assertEqual(status, 200, f"HEAD /health → {status}")
+            self.assertEqual(body, b"", "HEAD 不应返回 body")
+            self.assertIn(b"Content-Length:", head)
+        finally:
+            self._stop()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

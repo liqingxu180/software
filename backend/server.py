@@ -426,6 +426,22 @@ def _post_type_error(path: str, data: dict):
     return None
 
 
+def _query_limit(q: dict, default: int = 100, lo: int = 1, hi: int = 1000) -> int:
+    """GET ?limit= 的统一校验：非整数/越界抛 ValueError（调用方转 400）。
+
+    第 29 轮：`limit=9223372036854775808` 会让 sqlite3 绑定 OverflowError → 500；
+    另外 scheduler._limit 本来就会对越界值抛 ValueError，但调用它的几个路由没接住。
+    """
+    raw = (q.get("limit") or [str(default)])[0]
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("limit must be an integer")
+    if not lo <= v <= hi:
+        raise ValueError(f"limit must be between {lo} and {hi}")
+    return v
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "StudyFlowBackend/0.4"
     # H8：连接级超时（秒）—— 防止慢连接无限占住 ThreadingHTTPServer 的线程
@@ -437,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(code)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -447,9 +463,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS")
         self.end_headers()
-        self.wfile.write(body)
+        # 第 29 轮：HEAD 复用 GET 路由，但不发 body（Content-Length 仍按 GET 的 body 长度）
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
 
     def _error(self, code: int, err: str, msg: str, reason: str = "REQUEST") -> None:
         """C05：错误响应统一带 degraded/reason。"""
@@ -467,6 +485,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self._send(204, None)
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        """HEAD：走 GET 的路由与状态码，但**不发 body**。
+
+        第 29 轮：BaseHTTPRequestHandler 默认没有 do_HEAD，所有 GET 路由的 HEAD
+        都返回 501 + text/html（不是统一 JSON 信封）。这里复用 do_GET、
+        由 _send 的 _head_only 抑制 body。
+        """
+        self._head_only = True
+        try:
+            self.do_GET()
+        finally:
+            self._head_only = False
 
     # H8（2026-12-18 审核）：请求体上限。默认 64MB（音频 base64 上限 48MB + JSON 包装），
     # 可用 STUDYFLOW_MAX_BODY 覆盖（非法/非正回退默认并告警，见 _env_max_body）。
@@ -572,9 +603,10 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/review/logs":
                 course = (q.get("course") or q.get("course_id") or [None])[0]
                 try:
-                    limit = int((q.get("limit") or ["50"])[0])
-                except (TypeError, ValueError):
-                    limit = 50
+                    limit = _query_limit(q, 50)
+                except ValueError as exc:
+                    self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
                 logs = store.list_review_logs(course, limit=limit)
                 self._send(200, {"logs": logs, "count": len(logs)})
                 return
@@ -628,15 +660,16 @@ class Handler(BaseHTTPRequestHandler):
             if p in ("/scheduler/shadow", "/scheduler/history", "/scheduler/config_history"):
                 card_id = (q.get("card_id") or [None])[0]
                 try:
-                    limit = int((q.get("limit") or ["100"])[0])
-                except (TypeError, ValueError):
-                    limit = 100
-                if p == "/scheduler/shadow":
-                    rows, key = scheduler.list_shadow_logs(card_id, limit=limit), "logs"
-                elif p == "/scheduler/history":
-                    rows, key = scheduler.list_review_history(card_id, limit=limit), "events"
-                else:
-                    rows, key = scheduler.list_config_history(limit=limit), "history"
+                    limit = _query_limit(q, 100)
+                    if p == "/scheduler/shadow":
+                        rows, key = scheduler.list_shadow_logs(card_id, limit=limit), "logs"
+                    elif p == "/scheduler/history":
+                        rows, key = scheduler.list_review_history(card_id, limit=limit), "events"
+                    else:
+                        rows, key = scheduler.list_config_history(limit=limit), "history"
+                except ValueError as exc:
+                    self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
                 self._send(200, {key: rows, "count": len(rows), "degraded": False})
                 return
             if p in ("/knowledge_points", "/questions", "/mastery_records"):
@@ -681,10 +714,10 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/review/shadow":
                 card_id = (q.get("card_id") or [None])[0]
                 try:
-                    limit = int((q.get("limit") or ["100"])[0])
-                except (TypeError, ValueError):
-                    limit = 100
-                logs = scheduler.list_shadow_logs(card_id, limit=limit)
+                    logs = scheduler.list_shadow_logs(card_id, limit=_query_limit(q, 100))
+                except ValueError as exc:
+                    self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
                 self._send(200, {"logs": logs, "count": len(logs)})
                 return
             if p == "/review/config":
@@ -693,18 +726,18 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/review/history":
                 card_id = (q.get("card_id") or [None])[0]
                 try:
-                    limit = int((q.get("limit") or ["100"])[0])
-                except (TypeError, ValueError):
-                    limit = 100
-                events = scheduler.list_review_history(card_id, limit=limit)
+                    events = scheduler.list_review_history(card_id, limit=_query_limit(q, 100))
+                except ValueError as exc:
+                    self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
                 self._send(200, {"events": events, "count": len(events)})
                 return
             if p == "/review/config/history":
                 try:
-                    limit = int((q.get("limit") or ["100"])[0])
-                except (TypeError, ValueError):
-                    limit = 100
-                hist = scheduler.list_config_history(limit=limit)
+                    hist = scheduler.list_config_history(limit=_query_limit(q, 100))
+                except ValueError as exc:
+                    self._error(400, "bad_limit", str(exc), "REQUEST")
+                    return
                 self._send(200, {"history": hist, "count": len(hist)})
                 return
             out = study_api.handle_get(p, q)

@@ -70,11 +70,19 @@ _ADDED_COLUMNS = {
         "qid": "TEXT",
         "wrong_answer": "TEXT DEFAULT ''",
         "error_type": "TEXT DEFAULT ''",
+        # 第 29 轮：旧库（B04 之前的 mastery_record）缺下面这几列，迁移后
+        # list_mastery_records / add_mastery / mastery_stats 都会报 no such column。
+        "difficulty": "TEXT DEFAULT ''",
+        "correct": "INTEGER DEFAULT 0",
+        "score": "REAL DEFAULT 0",
+        "stuck_sec": "INTEGER DEFAULT 0",
+        "note": "TEXT DEFAULT ''",
         "first_cause": "TEXT DEFAULT ''",
         "review_count": "INTEGER DEFAULT 0",
         "mastery_status": "TEXT DEFAULT '未掌握'",
         "reason": "TEXT DEFAULT ''",
         "revoked": "INTEGER DEFAULT 0",
+        "created_at": "TEXT DEFAULT ''",   # 旧库没有；ALTER 不能用非常量默认值
     },
     "review_log": {
         "context_id": "TEXT DEFAULT ''",
@@ -1284,3 +1292,7 @@ for _name in _AUTOCLOSE_FUNCS:
     if callable(_fn):
         globals()[_name] = _autoclose_conn(_fn)
 del _name, _fn
+
+# 第 29 轮：add_mastery_record = add_mastery 是在包装循环之前定义的别名，
+# 它指向的是**未包装**的原函数（异常时连接不会被关）。包装完成后重新绑定。
+add_mastery_record = add_mastery
